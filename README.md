@@ -1,5 +1,7 @@
 # blurwall
 
+[![CI](https://github.com/Manavsharma7017/blurwall/actions/workflows/ci.yml/badge.svg)](https://github.com/Manavsharma7017/blurwall/actions/workflows/ci.yml)
+
 <img src="assets/blurwall-256.png" width="96" alt="blurwall icon">
 
 blurwall is a small Windows 10/11 tray utility that blurs the wallpaper behind your desktop icons while app windows are open. When the desktop is clear again, the sharp wallpaper fades back in. Transitions take about 250 ms (see Animation), and the blur sits between the wallpaper and the icons, so the icons stay sharp.
@@ -51,6 +53,8 @@ Double-click `blurwall.exe` or run it from a terminal. A tray icon appears.
   - **Blur when**: Always / When an app is focused / When any app window is open (default) / Only when a window is maximized
   - **Animation**: Smooth (default; the wallpaper visibly gets blurrier, like phone launchers; keeps 5 pre-blurred levels, ~40 MB at 1080p) / Fade only / Off
   - **Enabled** and **Start with Windows** switches (Start with Windows writes the registry Run key for the current exe; re-toggle it if you move the exe)
+  - **Pause during fullscreen apps** (default on): freezes blurwall while a game, video or presentation is fullscreen
+  - **Ignored apps**: click **Add** to pick from the apps open right now; their windows never trigger the blur (✕ removes one)
   - Keyboard: Tab to move, arrows / PageUp / PageDown / Home / End for sliders, Space to toggle, Esc to close.
 - **Right-click** for the menu: Enabled, Settings…, Exit.
 

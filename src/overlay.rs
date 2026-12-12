@@ -29,7 +29,9 @@ use crate::{FADE_TICK_MS, TIMER_FADE};
 use std::cell::RefCell;
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
     EndPaint, InvalidateRect, ScreenToClient, SelectObject, AC_SRC_OVER, BITMAPINFO,
@@ -40,9 +42,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindow, KillTimer, RegisterClassW,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_TOP,
-    LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_NCHITTEST,
+    WM_PAINT, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT,
 };
 
 /// Fade / crossfade duration.
@@ -80,7 +82,8 @@ impl Dib {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: bi is a valid BITMAPINFO; bits receives the pixel pointer.
-        let bmp = unsafe { CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+        let bmp =
+            unsafe { CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
         if bits.is_null() {
             // SAFETY: bmp was just created by us.
             unsafe {
@@ -90,7 +93,11 @@ impl Dib {
         }
         // SAFETY: the DIB has w*h*4 bytes at `bits`; bgra has at least that many (checked).
         unsafe {
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, (w as usize) * (h as usize) * 4);
+            std::ptr::copy_nonoverlapping(
+                bgra.as_ptr(),
+                bits as *mut u8,
+                (w as usize) * (h as usize) * 4,
+            );
         }
         // SAFETY: creating a memory DC and selecting our own bitmap into it.
         let (dc, old) = unsafe {
@@ -101,7 +108,13 @@ impl Dib {
             }
             (dc, SelectObject(dc, bmp.into()))
         };
-        Some(Dib { bmp, dc, old, width: w, height: h })
+        Some(Dib {
+            bmp,
+            dc,
+            old,
+            width: w,
+            height: h,
+        })
     }
 
     /// All levels of a frame, or None (freeing any partial result) if one fails.
@@ -239,7 +252,8 @@ pub fn create(target: &Target, screen_rect: RECT) -> Result<(), String> {
     destroy_window_only();
     let class = w!("blurwall_overlay");
     // SAFETY: plain Win32 calls with valid arguments.
-    let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    let hinstance =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance.into(),
@@ -290,7 +304,15 @@ pub fn create(target: &Target, screen_rect: RECT) -> Result<(), String> {
     }
     // SAFETY: valid hwnds.
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(target.insert_after.unwrap_or(HWND_TOP)), x, y, w, h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(target.insert_after.unwrap_or(HWND_TOP)),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
     }
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -308,7 +330,10 @@ pub fn create(target: &Target, screen_rect: RECT) -> Result<(), String> {
 }
 
 fn client_rect(target: &Target, r: RECT) -> (i32, i32, i32, i32) {
-    let mut p = POINT { x: r.left, y: r.top };
+    let mut p = POINT {
+        x: r.left,
+        y: r.top,
+    };
     // SAFETY: parent is a window handle; p is a valid POINT.
     unsafe {
         let _ = ScreenToClient(target.parent, &mut p);
@@ -370,7 +395,12 @@ pub fn hwnd() -> Option<HWND> {
 /// Install a new frame (see module docs for crossfade behaviour). Takes ownership.
 pub fn set_frame(frame: Frame) {
     let Some(new) = Dib::from_frame(&frame) else {
-        log!("overlay: invalid frame {}x{} ({} levels)", frame.width, frame.height, frame.levels.len());
+        log!(
+            "overlay: invalid frame {}x{} ({} levels)",
+            frame.width,
+            frame.height,
+            frame.levels.len()
+        );
         return;
     };
     let (dead, crossfading, hwnd) = STATE.with(|s| {
@@ -423,8 +453,14 @@ pub fn set_visible(visible: bool) {
 fn update_visibility() {
     let (hwnd, show, alpha, animating, off, dead) = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let Some(hwnd) = s.hwnd else { return (None, false, 0.0, false, false, None) };
-        let to = if s.target_visible && !s.cur.is_empty() { 1.0 } else { 0.0 };
+        let Some(hwnd) = s.hwnd else {
+            return (None, false, 0.0, false, false, None);
+        };
+        let to = if s.target_visible && !s.cur.is_empty() {
+            1.0
+        } else {
+            0.0
+        };
         let mut dead = None;
         if to != s.fade_to {
             s.fade_from = s.p;
@@ -504,7 +540,11 @@ fn advance() {
             None => s.fade_to,
             Some(ms) => {
                 let f = frac_ms(s.fade_start, ms);
-                if f >= 1.0 { s.fade_to } else { s.fade_from + (s.fade_to - s.fade_from) * ease(f) }
+                if f >= 1.0 {
+                    s.fade_to
+                } else {
+                    s.fade_from + (s.fade_to - s.fade_from) * ease(f)
+                }
             }
         };
         let mut invalidate = is_progressive(s.animation, s.cur.len()) && s.p != before;
@@ -526,7 +566,14 @@ fn advance() {
             s.timer_running = false;
         }
         let alpha = window_alpha(s.p, s.animation, s.cur.len());
-        Some(Out { hwnd, alpha, hide, settled, invalidate, dead })
+        Some(Out {
+            hwnd,
+            alpha,
+            hide,
+            settled,
+            invalidate,
+            dead,
+        })
     });
     let Some(o) = out else { return };
     if let Some(d) = o.dead {
@@ -649,7 +696,15 @@ pub fn reposition(target: &Target, screen_rect: RECT) {
     let (x, y, w, h) = client_rect(target, screen_rect);
     // SAFETY: our own window; no STATE borrow is held.
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(target.insert_after.unwrap_or(HWND_TOP)), x, y, w, h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(target.insert_after.unwrap_or(HWND_TOP)),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -682,13 +737,24 @@ mod tests {
                 let mut bgra = Vec::with_capacity((w * h * 4) as usize);
                 for y in 0..h {
                     for x in 0..w {
-                        bgra.extend_from_slice(&[((x + shift) % 256) as u8, (y % 256) as u8, (40 * k as u32 % 256) as u8, 255]);
+                        bgra.extend_from_slice(&[
+                            ((x + shift) % 256) as u8,
+                            (y % 256) as u8,
+                            (40 * k as u32 % 256) as u8,
+                            255,
+                        ]);
                     }
                 }
                 bgra
             })
             .collect();
-        Frame { origin_x: 0, origin_y: 0, width: w, height: h, levels }
+        Frame {
+            origin_x: 0,
+            origin_y: 0,
+            width: w,
+            height: h,
+            levels,
+        }
     }
 
     #[test]
@@ -716,8 +782,17 @@ mod tests {
     fn fade_on_progman() {
         // SAFETY: plain lookup.
         let parent = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }.expect("Progman");
-        let target = Target { layout: crate::desktop::Layout::Modern, parent, insert_after: None };
-        let r = RECT { left: 0, top: 0, right: 400, bottom: 300 };
+        let target = Target {
+            layout: crate::desktop::Layout::Modern,
+            parent,
+            insert_after: None,
+        };
+        let r = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
         let p = || STATE.with(|s| s.borrow().p);
         create(&target, r).expect("create");
         assert!(is_alive());
@@ -735,7 +810,10 @@ mod tests {
             // Intensity change while fully shown crossfades (not in Off).
             set_frame(frame(100, if anim == Animation::Smooth { 5 } else { 1 }));
             pump(400);
-            assert!(STATE.with(|s| s.borrow().prev.is_none()), "{anim:?} crossfade finished");
+            assert!(
+                STATE.with(|s| s.borrow().prev.is_none()),
+                "{anim:?} crossfade finished"
+            );
             set_visible(false);
             if anim == Animation::Off {
                 pump(20);

@@ -7,6 +7,8 @@
 //! animation=smooth       ; smooth | fade | off
 //! blur=30                ; blur strength percent, 0..=100 (0 = no blur)
 //! dim=0                  ; percent black over the blur, 0..=100
+//! ignore=a.exe;b.exe     ; exe names whose windows never trigger blur
+//! pause_fullscreen=true  ; freeze blur while a fullscreen app is in front
 //! ```
 //! A legacy `intensity=` token (super_light | light | medium | strong | extra_strong) is mapped
 //! to a `blur` percentage when no `blur=` key is present.
@@ -137,7 +139,7 @@ impl BlurMode {
 }
 
 /// All persisted settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
     pub mode: BlurMode,
@@ -146,6 +148,23 @@ pub struct Config {
     pub blur: u8,
     /// Dim (black overlay) percent, 0..=100.
     pub dim: u8,
+    /// Exe file names (e.g. "rainmeter.exe"), stored lowercase, deduplicated, sorted. Windows of
+    /// these apps never trigger blur.
+    pub ignore: Vec<String>,
+    /// Freeze blur state/animation/rebuilds while a fullscreen app is in front. Default true.
+    pub pause_fullscreen: bool,
+}
+
+/// Split a `;`-separated exe list: trim, lowercase, drop empties, dedup, sort.
+pub fn normalize_ignore(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = s
+        .split(';')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 impl Default for Config {
@@ -157,6 +176,8 @@ impl Default for Config {
             animation: Animation::Smooth,
             blur: BLUR_DEFAULT,
             dim: 0,
+            ignore: Vec::new(),
+            pause_fullscreen: true,
         }
     }
 }
@@ -207,16 +228,17 @@ impl Config {
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
-            // Strip an inline "; comment" after the value.
-            let line = match line.find(';') {
-                Some(i) => &line[..i],
-                None => line,
-            };
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
             let key = key.trim().to_ascii_lowercase();
-            let value = value.trim();
+            // `ignore` uses ';' as its list separator, so it takes the raw value; every other
+            // key strips an inline "; comment" after the value.
+            let value = if key == "ignore" {
+                value.trim()
+            } else {
+                value.split(';').next().unwrap_or("").trim()
+            };
             match key.as_str() {
                 "enabled" => {
                     if value.eq_ignore_ascii_case("true") || value == "1" {
@@ -251,6 +273,14 @@ impl Config {
                         cfg.dim = d;
                     }
                 }
+                "ignore" => cfg.ignore = normalize_ignore(value),
+                "pause_fullscreen" => {
+                    if value.eq_ignore_ascii_case("true") || value == "1" {
+                        cfg.pause_fullscreen = true;
+                    } else if value.eq_ignore_ascii_case("false") || value == "0" {
+                        cfg.pause_fullscreen = false;
+                    }
+                }
                 _ => {}
             }
         }
@@ -265,12 +295,14 @@ impl Config {
     /// Serialize to ini text (pure; used by `save` and tests).
     pub fn to_ini(&self) -> String {
         format!(
-            "enabled={}\nmode={}\nanimation={}\nblur={}\ndim={}\n",
+            "enabled={}\nmode={}\nanimation={}\nblur={}\ndim={}\nignore={}\npause_fullscreen={}\n",
             self.enabled,
             self.mode.as_str(),
             self.animation.as_str(),
             self.blur,
-            self.dim
+            self.dim,
+            self.ignore.join(";"),
+            self.pause_fullscreen
         )
     }
 }
@@ -333,7 +365,14 @@ mod tests {
                 for animation in Animation::ALL {
                     for blur in [0u8, 1, 30, 57, 99, 100] {
                         for dim in [0u8, 10, 33, 100] {
-                            let c = Config { enabled, mode, animation, blur, dim };
+                            let c = Config {
+                                enabled,
+                                mode,
+                                animation,
+                                blur,
+                                dim,
+                                ..Config::default()
+                            };
                             assert_eq!(Config::from_ini(&c.to_ini()), c);
                         }
                     }
@@ -344,7 +383,8 @@ mod tests {
 
     #[test]
     fn garbage_falls_back_per_key() {
-        let text = "enabled=maybe\nmode=bogus\nanimation=wobble\nblur=lots\ndim=x\n\x00\x01 junk\n=====\n";
+        let text =
+            "enabled=maybe\nmode=bogus\nanimation=wobble\nblur=lots\ndim=x\n\x00\x01 junk\n=====\n";
         let c = Config::from_ini(text);
         assert_eq!(c, Config::default());
     }
@@ -408,7 +448,13 @@ mod tests {
 
     #[test]
     fn legacy_intensity_migrates() {
-        for (tok, pct) in [("super_light", 7), ("light", 14), ("medium", 29), ("strong", 50), ("EXTRA_STRONG", 79)] {
+        for (tok, pct) in [
+            ("super_light", 7),
+            ("light", 14),
+            ("medium", 29),
+            ("strong", 50),
+            ("EXTRA_STRONG", 79),
+        ] {
             assert_eq!(Config::from_ini(&format!("intensity={tok}\n")).blur, pct);
         }
         // Old dim values stay valid percentages.
@@ -419,5 +465,45 @@ mod tests {
         assert_eq!(Config::from_ini("intensity=bogus\n").blur, 30);
         // Saved output no longer contains the legacy key.
         assert!(!Config::default().to_ini().contains("intensity"));
+    }
+
+    #[test]
+    fn ignore_and_pause_fullscreen() {
+        let c = Config {
+            ignore: vec!["rainmeter.exe".into(), "yasb.exe".into()],
+            pause_fullscreen: false,
+            ..Config::default()
+        };
+        let text = c.to_ini();
+        assert!(text.contains(
+            "ignore=rainmeter.exe;yasb.exe
+"
+        ));
+        assert_eq!(Config::from_ini(&text), c);
+        // Normalization: trim, lowercase, drop empties, dedup, sort.
+        let c = Config::from_ini(
+            "ignore= YASB.exe ;;rainmeter.EXE; yasb.exe ;
+",
+        );
+        assert_eq!(
+            c.ignore,
+            vec!["rainmeter.exe".to_string(), "yasb.exe".to_string()]
+        );
+        // Empty.
+        let c = Config::from_ini(
+            "ignore=
+",
+        );
+        assert!(c.ignore.is_empty());
+        assert_eq!(
+            Config::from_ini(&Config::default().to_ini()),
+            Config::default()
+        );
+        // pause_fullscreen forms and default.
+        assert!(Config::default().pause_fullscreen);
+        assert!(!Config::from_ini("pause_fullscreen=0").pause_fullscreen);
+        assert!(!Config::from_ini("pause_fullscreen=FALSE").pause_fullscreen);
+        assert!(Config::from_ini("pause_fullscreen=1").pause_fullscreen);
+        assert!(Config::from_ini("pause_fullscreen=maybe").pause_fullscreen);
     }
 }

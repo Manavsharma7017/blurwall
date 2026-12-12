@@ -11,11 +11,7 @@
 //!   icon from resources (id 1 enabled / 2 disabled, LoadIconMetric), tip "blurwall"), attach (desktop::find_target + overlay::create),
 //!   overlay::set_animation, install detect hooks, request a frame (wallpaper::spawn_build), evaluate once.
 //! - WM_APP_TRAY: left click (WM_LBUTTONUP) opens/focuses the settings window (settings.rs);
-//!   WM_RBUTTONUP/WM_CONTEXTMENU: popup menu
-//!     ✓ Enabled
-//!     Settings…
-//!     ──
-//!     Exit
+//!   WM_RBUTTONUP/WM_CONTEXTMENU: popup menu `✓ Enabled | Settings… | ── | Exit`
 //!   (SetForegroundWindow before TrackPopupMenu, PostMessage WM_NULL after.) Blur mode, intensity,
 //!   dim, animation and autostart live in the settings window, which calls `apply_settings`
 //!   (save, re-evaluate, overlay::set_animation, debounced frame rebuild via TIMER_REBUILD).
@@ -57,7 +53,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -100,7 +96,6 @@ const ICON_DISABLED_ID: u16 = 2;
 /// Tray icon id (NOTIFYICONDATAW::uID).
 pub const TRAY_ID: u32 = 1;
 
-
 struct App {
     config: Config,
     hooks: Option<detect::Hooks>,
@@ -108,6 +103,10 @@ struct App {
     controller: HWND,
     generation: u64,
     last_visible: bool,
+    /// A fullscreen app is in front and `pause_fullscreen` is on: blur state is frozen.
+    paused: bool,
+    /// A frame was requested while paused; build it on resume.
+    pending_frame: bool,
 }
 
 thread_local! {
@@ -137,7 +136,11 @@ fn tray_data(hwnd: HWND, enabled: bool) -> NOTIFYICONDATAW {
     };
     let (on, off) = ICONS.with(|c| c.get());
     nid.hIcon = if enabled { on } else { off };
-    let tip = if enabled { "blurwall" } else { "blurwall (disabled)" };
+    let tip = if enabled {
+        "blurwall"
+    } else {
+        "blurwall (disabled)"
+    };
     for (i, c) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
@@ -148,7 +151,13 @@ fn tray_data(hwnd: HWND, enabled: bool) -> NOTIFYICONDATAW {
 fn load_icon(hinstance: HINSTANCE, id: u16) -> HICON {
     // SAFETY: MAKEINTRESOURCE-style id; the returned handle is owned by us (destroyed in
     // `free_icons`).
-    let r = unsafe { LoadIconMetric(Some(hinstance), PCWSTR(id as usize as *const u16), LIM_SMALL) };
+    let r = unsafe {
+        LoadIconMetric(
+            Some(hinstance),
+            PCWSTR(id as usize as *const u16),
+            LIM_SMALL,
+        )
+    };
     match r {
         Ok(i) => i,
         Err(e) => {
@@ -172,9 +181,14 @@ fn free_icons() {
 /// (Re)load both icons; the old ones are destroyed after the new ones are cached.
 fn load_icons() {
     // SAFETY: null module name = current exe.
-    let Ok(h) = (unsafe { GetModuleHandleW(None) }) else { return };
+    let Ok(h) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
     let hinstance = HINSTANCE(h.0);
-    let new = (load_icon(hinstance, ICON_ID), load_icon(hinstance, ICON_DISABLED_ID));
+    let new = (
+        load_icon(hinstance, ICON_ID),
+        load_icon(hinstance, ICON_DISABLED_ID),
+    );
     let old = ICONS.with(|c| c.replace(new));
     for h in [old.0, old.1] {
         if !h.is_invalid() {
@@ -196,13 +210,19 @@ fn tray_op(op: NOTIFY_ICON_MESSAGE) {
     }
 }
 
-
 fn attach() {
     let screen = desktop::virtual_screen_rect();
     match desktop::find_target() {
         Ok(t) => {
-            log!("attaching ({:?} layout) parent={:?} below={:?}", t.layout, t.parent, t.insert_after);
-            let same_parent = with_app(|a| a.target.map(|o| o.parent == t.parent)).flatten() == Some(true);
+            log!(
+                "attaching ({:?} layout) parent={:?} below={:?}",
+                t.layout,
+                t.parent,
+                t.insert_after
+            );
+            let same_parent = with_app(|a| a.target.as_ref().map(|o| o.parent == t.parent))
+                .flatten()
+                == Some(true);
             if overlay::is_alive() && same_parent {
                 overlay::reposition(&t, screen);
             } else if let Err(e) = overlay::create(&t, screen) {
@@ -216,28 +236,65 @@ fn attach() {
 
 fn request_frame() {
     let Some((hwnd, generation, cfg)) = with_app(|a| {
+        if a.paused {
+            a.pending_frame = true;
+            return None;
+        }
         a.generation += 1;
-        (a.controller, a.generation, a.config)
-    }) else {
+        Some((a.controller, a.generation, a.config.clone()))
+    })
+    .flatten() else {
         return;
     };
-    let levels = if cfg.animation == Animation::Smooth { SMOOTH_LEVELS } else { 1 };
+    let levels = if cfg.animation == Animation::Smooth {
+        SMOOTH_LEVELS
+    } else {
+        1
+    };
     wallpaper::spawn_build(
         hwnd,
         generation,
-        wallpaper::BuildParams { blur: cfg.blur, levels, dim: cfg.dim },
+        wallpaper::BuildParams {
+            blur: cfg.blur,
+            levels,
+            dim: cfg.dim,
+        },
     );
 }
 
 fn reevaluate() {
-    let Some((hwnd, mode)) = with_app(|a| (a.controller, a.config.mode)) else {
+    let Some((mode, ignore, pause_fs)) = with_app(|a| {
+        (
+            a.config.mode,
+            a.config.ignore.clone(),
+            a.config.pause_fullscreen,
+        )
+    }) else {
         return;
     };
-    let mut own = vec![hwnd];
-    if let Some(o) = overlay::hwnd() {
-        own.push(o);
+    if pause_fs && detect::fullscreen_app_active() {
+        let newly = with_app(|a| !std::mem::replace(&mut a.paused, true)).unwrap_or(false);
+        if newly {
+            log!("paused (fullscreen app)");
+        }
+        return;
     }
-    let result = detect::evaluate(mode, &own);
+    let resumed = with_app(|a| {
+        if std::mem::replace(&mut a.paused, false) {
+            Some(std::mem::replace(&mut a.pending_frame, false))
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(pending) = resumed {
+        log!("resumed");
+        if pending {
+            request_frame();
+        }
+    }
+    let own = own_windows();
+    let result = detect::evaluate(mode, &own, &ignore);
     let visible = with_app(|a| {
         if let Some(v) = result {
             a.last_visible = v;
@@ -247,6 +304,18 @@ fn reevaluate() {
     if let Some(v) = visible {
         overlay::set_visible(v);
     }
+}
+
+/// Our own windows (controller, overlay), excluded from detection.
+pub fn own_windows() -> Vec<HWND> {
+    let mut own = Vec::new();
+    if let Some(c) = controller() {
+        own.push(c);
+    }
+    if let Some(o) = overlay::hwnd() {
+        own.push(o);
+    }
+    own
 }
 
 fn cleanup() {
@@ -267,19 +336,23 @@ fn cleanup() {
 }
 
 fn save_config() {
-    if let Some(c) = with_app(|a| a.config) {
+    if let Some(c) = with_app(|a| a.config.clone()) {
         c.save();
     }
 }
 
 fn show_menu() {
-    let Some((hwnd, cfg)) = with_app(|a| (a.controller, a.config)) else {
+    let Some((hwnd, cfg)) = with_app(|a| (a.controller, a.config.clone())) else {
         return;
     };
     // SAFETY: all handles are created here or owned by us; no app borrow is held.
     let cmd = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let flags = if cfg.enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let flags = if cfg.enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
         let _ = AppendMenuW(menu, flags, ID_ENABLED, w!("Enabled"));
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -327,7 +400,7 @@ fn handle_command(id: usize) {
 
 /// Current configuration (for the settings window).
 pub fn current_config() -> Option<Config> {
-    with_app(|a| a.config)
+    with_app(|a| a.config.clone())
 }
 
 /// Apply a new config from the settings window: save it; if enabled/mode changed → re-evaluate
@@ -335,8 +408,7 @@ pub fn current_config() -> Option<Config> {
 /// blur or dim changed → (re)arm a 150 ms TIMER_REBUILD so slider drags don't spam rebuilds.
 pub fn apply_settings(new: Config) {
     let Some((old, hwnd)) = with_app(|a| {
-        let old = a.config;
-        a.config = new;
+        let old = std::mem::replace(&mut a.config, new.clone());
         (old, a.controller)
     }) else {
         return;
@@ -345,7 +417,15 @@ pub fn apply_settings(new: Config) {
     let mode_changed = old.mode != new.mode;
     let anim_changed = old.animation != new.animation;
     let strength_changed = old.blur != new.blur || old.dim != new.dim;
-    if !(enabled_changed || mode_changed || anim_changed || strength_changed) {
+    let ignore_changed = old.ignore != new.ignore;
+    let pause_changed = old.pause_fullscreen != new.pause_fullscreen;
+    if !(enabled_changed
+        || mode_changed
+        || anim_changed
+        || strength_changed
+        || ignore_changed
+        || pause_changed)
+    {
         return;
     }
     if strength_changed && !(enabled_changed || mode_changed || anim_changed) {
@@ -356,7 +436,7 @@ pub fn apply_settings(new: Config) {
     if enabled_changed {
         tray_op(NIM_MODIFY);
     }
-    if enabled_changed || mode_changed {
+    if enabled_changed || mode_changed || ignore_changed || pause_changed {
         reevaluate();
     }
     if anim_changed {
@@ -394,7 +474,11 @@ fn on_frame_ready(wparam: WPARAM, lparam: LPARAM) {
         frame.height,
         frame.origin_x,
         frame.origin_y,
-        if mismatched { " — virtual screen changed, rebuilding" } else { "" }
+        if mismatched {
+            " — virtual screen changed, rebuilding"
+        } else {
+            ""
+        }
     );
     overlay::set_frame(*frame);
     if mismatched {
@@ -541,7 +625,9 @@ fn main() {
             return;
         }
     };
-    let Some(hwnd) = create_controller(hinstance) else { return };
+    let Some(hwnd) = create_controller(hinstance) else {
+        return;
+    };
 
     APP.with(|c| {
         *c.borrow_mut() = Some(App {
@@ -551,6 +637,8 @@ fn main() {
             controller: hwnd,
             generation: 0,
             last_visible: false,
+            paused: false,
+            pending_frame: false,
         });
     });
 

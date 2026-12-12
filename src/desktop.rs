@@ -6,8 +6,8 @@ use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowRect,
-    IsWindowVisible, SendMessageTimeoutW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL,
+    IsWindowVisible, SendMessageTimeoutW, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// Which Explorer desktop layout was found.
@@ -75,7 +75,11 @@ pub fn find_target() -> Result<Target, String> {
         if cfg!(debug_assertions) {
             dump_tree();
         }
-        return Ok(Target { layout: Layout::Modern, parent: progman, insert_after: defview_in_progman });
+        return Ok(Target {
+            layout: Layout::Modern,
+            parent: progman,
+            insert_after: defview_in_progman,
+        });
     }
 
     // Legacy: top-level window holding SHELLDLL_DefView, wallpaper WorkerW is its next sibling.
@@ -89,7 +93,11 @@ pub fn find_target() -> Result<Target, String> {
             if cfg!(debug_assertions) {
                 dump_tree();
             }
-            return Ok(Target { layout: Layout::Legacy, parent: wallpaper, insert_after: None });
+            return Ok(Target {
+                layout: Layout::Legacy,
+                parent: wallpaper,
+                insert_after: None,
+            });
         }
     }
 
@@ -99,7 +107,11 @@ pub fn find_target() -> Result<Target, String> {
         defview_in_progman
     );
     dump_tree();
-    Ok(Target { layout: Layout::Modern, parent: progman, insert_after: defview_in_progman })
+    Ok(Target {
+        layout: Layout::Modern,
+        parent: progman,
+        insert_after: defview_in_progman,
+    })
 }
 
 /// FindWindowExW wrapper: Some(hwnd) if found and non-null.
@@ -207,7 +219,12 @@ pub fn virtual_screen_rect() -> RECT {
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
     };
-    RECT { left: x, top: y, right: x + cx, bottom: y + cy }
+    RECT {
+        left: x,
+        top: y,
+        right: x + cx,
+        bottom: y + cy,
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +238,9 @@ mod tests {
         eprintln!("find_target -> {:?}", t);
         dump_tree();
         let r = virtual_screen_rect();
-        eprintln!("virtual screen: {},{},{},{}", r.left, r.top, r.right, r.bottom);
+        eprintln!(
+            "virtual screen: {},{},{},{}",
+            r.left, r.top, r.right, r.bottom
+        );
     }
 }

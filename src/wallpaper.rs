@@ -28,8 +28,8 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Shell::{
-    DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT,
-    DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
+    DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
+    DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -122,7 +122,9 @@ impl Drop for ComGuard {
 
 fn transcoded_wallpaper_path() -> Option<String> {
     let appdata = std::env::var("APPDATA").ok()?;
-    Some(format!(r"{appdata}\Microsoft\Windows\Themes\TranscodedWallpaper"))
+    Some(format!(
+        r"{appdata}\Microsoft\Windows\Themes\TranscodedWallpaper"
+    ))
 }
 
 fn load_image(path: &str) -> Result<RgbaImage, String> {
@@ -147,7 +149,12 @@ impl ImageCache {
         let t = Instant::now();
         let loaded = match load_image(path) {
             Ok(img) => {
-                log!("wallpaper: decoded {path} ({}x{}) in {:?}", img.width(), img.height(), t.elapsed());
+                log!(
+                    "wallpaper: decoded {path} ({}x{}) in {:?}",
+                    img.width(),
+                    img.height(),
+                    t.elapsed()
+                );
                 Some(Arc::new(img))
             }
             Err(e) => {
@@ -213,7 +220,12 @@ pub fn fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u3
         (((sw * dh) as f64 / sh as f64).round() as u64, dh)
     };
     let (w, h) = (w.clamp(1, dw), h.clamp(1, dh));
-    (((dw - w) / 2) as u32, ((dh - h) / 2) as u32, w as u32, h as u32)
+    (
+        ((dw - w) / 2) as u32,
+        ((dh - h) / 2) as u32,
+        w as u32,
+        h as u32,
+    )
 }
 
 /// Placement (x, y, w, h) of the source at native size centered in the destination ("Center").
@@ -229,12 +241,23 @@ pub fn center_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (i64, i64,
 
 /// Bounding rect (left, top, right, bottom) of a set of monitor rects.
 pub fn union_rect(rects: &[(i32, i32, i32, i32)]) -> Option<(i32, i32, i32, i32)> {
-    rects.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+    rects
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
 }
 
 /// A monitor's sub-rectangle (x, y, w, h) inside the span canvas whose origin is `union`'s top-left.
-pub fn span_sub_rect(union: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)) -> (u32, u32, u32, u32) {
-    ((rect.0 - union.0) as u32, (rect.1 - union.1) as u32, (rect.2 - rect.0) as u32, (rect.3 - rect.1) as u32)
+pub fn span_sub_rect(
+    union: (i32, i32, i32, i32),
+    rect: (i32, i32, i32, i32),
+) -> (u32, u32, u32, u32) {
+    (
+        (rect.0 - union.0) as u32,
+        (rect.1 - union.1) as u32,
+        (rect.2 - rect.0) as u32,
+        (rect.3 - rect.1) as u32,
+    )
 }
 
 /// Fill: scale to cover and center-crop, producing exactly (w, h).
@@ -303,7 +326,10 @@ fn render_levels(canvas: &RgbaImage, w: u32, h: u32, blur: u8, levels: usize) ->
             let t = Instant::now();
             let (d, sigma) = level_params(blur_sigma(blur), k, levels);
             let img = blur_level(canvas, w, h, d, sigma);
-            log!("wallpaper: level {k}/{levels} {w}x{h} (d={d}, sigma={sigma:.2}) in {:?}", t.elapsed());
+            log!(
+                "wallpaper: level {k}/{levels} {w}x{h} (d={d}, sigma={sigma:.2}) in {:?}",
+                t.elapsed()
+            );
             img
         })
         .collect()
@@ -387,7 +413,14 @@ pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
         unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) };
 
     let mut frame = match created {
-        Ok(dw) => compose_monitors(&dw, &mut cache, fallback_path.as_deref(), (vx, vy, fw, fh), blur, levels),
+        Ok(dw) => compose_monitors(
+            &dw,
+            &mut cache,
+            fallback_path.as_deref(),
+            (vx, vy, fw, fh),
+            blur,
+            levels,
+        ),
         Err(e) => {
             log!("wallpaper: IDesktopWallpaper unavailable: {e}");
             None
@@ -399,7 +432,10 @@ pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
         let src = fallback_path
             .as_deref()
             .and_then(|p| cache.get(p))
-            .ok_or_else(|| "no usable wallpaper image (IDesktopWallpaper and TranscodedWallpaper both failed)".to_string())?;
+            .ok_or_else(|| {
+                "no usable wallpaper image (IDesktopWallpaper and TranscodedWallpaper both failed)"
+                    .to_string()
+            })?;
         let canvas = fill_canvas(&src, fw, fh);
         let bufs = render_levels(&canvas, fw, fh, blur, levels)
             .iter()
@@ -419,8 +455,17 @@ pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
             apply_dim(buf, dim_factor(params.dim, i + 1, n));
         }
     }
-    log!("wallpaper: frame ({n} levels) built in {:?}", total.elapsed());
-    Ok(Frame { origin_x: vx, origin_y: vy, width: fw, height: fh, levels: levels_buf })
+    log!(
+        "wallpaper: frame ({n} levels) built in {:?}",
+        total.elapsed()
+    );
+    Ok(Frame {
+        origin_x: vx,
+        origin_y: vy,
+        width: fw,
+        height: fh,
+        levels: levels_buf,
+    })
 }
 
 /// One monitor as reported by IDesktopWallpaper.
@@ -442,11 +487,17 @@ fn compose_monitors(
     levels: usize,
 ) -> Option<Vec<Vec<u8>>> {
     // SAFETY: `dw` is a valid COM interface; these calls take no pointers from us.
-    let count = unsafe { dw.GetMonitorDevicePathCount() }.map_err(|e| log!("wallpaper: monitor count: {e}")).ok()?;
+    let count = unsafe { dw.GetMonitorDevicePathCount() }
+        .map_err(|e| log!("wallpaper: monitor count: {e}"))
+        .ok()?;
     // SAFETY: as above.
     let bg = unsafe { dw.GetBackgroundColor() }.map(|c| c.0).unwrap_or(0);
     // COLORREF is 0x00BBGGRR; frame is BGRA.
-    let (r, g, b) = ((bg & 0xFF) as u8, ((bg >> 8) & 0xFF) as u8, ((bg >> 16) & 0xFF) as u8);
+    let (r, g, b) = (
+        (bg & 0xFF) as u8,
+        ((bg >> 8) & 0xFF) as u8,
+        ((bg >> 16) & 0xFF) as u8,
+    );
     let bg_rgba = Rgba([r, g, b, 255]);
     let mut base = Vec::with_capacity(fw as usize * fh as usize * 4);
     for _ in 0..(fw as usize * fh as usize) {
@@ -503,7 +554,11 @@ fn compose_monitors(
             log!("wallpaper: monitor {i}: empty rect, skipping");
             continue;
         }
-        mons.push(Mon { index: i, rect: (rect.left, rect.top, rect.right, rect.bottom), path });
+        mons.push(Mon {
+            index: i,
+            rect: (rect.left, rect.top, rect.right, rect.bottom),
+            path,
+        });
     }
 
     // Resolve a monitor's source image, falling back to TranscodedWallpaper.
@@ -524,7 +579,8 @@ fn compose_monitors(
         let t = Instant::now();
         let canvas = union.and_then(|u| {
             let first = &mons[0];
-            resolve(&first.path).map(|(_, src)| fill_canvas(&src, (u.2 - u.0) as u32, (u.3 - u.1) as u32))
+            resolve(&first.path)
+                .map(|(_, src)| fill_canvas(&src, (u.2 - u.0) as u32, (u.3 - u.1) as u32))
         });
         if canvas.is_some() {
             log!("wallpaper: span canvas built in {:?}", t.elapsed());
@@ -540,14 +596,23 @@ fn compose_monitors(
         let (mw, mh) = ((m.rect.2 - m.rect.0) as u32, (m.rect.3 - m.rect.1) as u32);
         let (canvas, used) = if layout == Layout::Span {
             let (Some(span), Some(u)) = (&span_canvas, union) else {
-                log!("wallpaper: monitor {}: no usable span image, leaving background color", m.index);
+                log!(
+                    "wallpaper: monitor {}: no usable span image, leaving background color",
+                    m.index
+                );
                 continue;
             };
             let (x, y, w, h) = span_sub_rect(u, m.rect);
-            (imageops::crop_imm(span, x, y, w, h).to_image(), "span canvas".to_string())
+            (
+                imageops::crop_imm(span, x, y, w, h).to_image(),
+                "span canvas".to_string(),
+            )
         } else {
             let Some((used, src)) = resolve(&m.path) else {
-                log!("wallpaper: monitor {}: no usable image, leaving background color", m.index);
+                log!(
+                    "wallpaper: monitor {}: no usable image, leaving background color",
+                    m.index
+                );
                 continue;
             };
             (monitor_canvas(&src, mw, mh, layout, bg_rgba), used)
@@ -555,12 +620,22 @@ fn compose_monitors(
 
         let imgs = render_levels(&canvas, mw, mh, blur, levels);
         for (buf, img) in bufs.iter_mut().zip(&imgs) {
-            blit_bgra(buf, fw, fh, img, (m.rect.0 - vx) as i64, (m.rect.1 - vy) as i64);
+            blit_bgra(
+                buf,
+                fw,
+                fh,
+                img,
+                (m.rect.0 - vx) as i64,
+                (m.rect.1 - vy) as i64,
+            );
         }
         drawn += 1;
         log!(
             "wallpaper: monitor {} {mw}x{mh} at ({},{}) mode {layout:?} from {used} in {:?}",
-            m.index, m.rect.0, m.rect.1, t.elapsed()
+            m.index,
+            m.rect.0,
+            m.rect.1,
+            t.elapsed()
         );
     }
     if drawn == 0 {
@@ -620,7 +695,12 @@ mod tests {
         let (x, y, w, h) = fill_crop(10_000, 3, 1, 1000);
         assert!(w >= 1 && h >= 1 && x + w <= 10_000 && y + h <= 3);
         let (x, y, w, h) = fill_crop(u32::MAX, u32::MAX, u32::MAX, 1);
-        assert!(w >= 1 && h >= 1 && x as u64 + w as u64 <= u32::MAX as u64 && y as u64 + h as u64 <= u32::MAX as u64);
+        assert!(
+            w >= 1
+                && h >= 1
+                && x as u64 + w as u64 <= u32::MAX as u64
+                && y as u64 + h as u64 <= u32::MAX as u64
+        );
     }
 
     #[test]
@@ -667,8 +747,14 @@ mod tests {
         assert_eq!(*c.get_pixel(7, 7), bg);
         assert_ne!(*c.get_pixel(7, 4), bg);
         // Stretch / Fill give exact sizes.
-        assert_eq!(monitor_canvas(&src, 7, 9, Layout::Stretch, bg).dimensions(), (7, 9));
-        assert_eq!(monitor_canvas(&src, 7, 9, Layout::Fill, bg).dimensions(), (7, 9));
+        assert_eq!(
+            monitor_canvas(&src, 7, 9, Layout::Stretch, bg).dimensions(),
+            (7, 9)
+        );
+        assert_eq!(
+            monitor_canvas(&src, 7, 9, Layout::Fill, bg).dimensions(),
+            (7, 9)
+        );
     }
 
     #[test]
@@ -746,7 +832,10 @@ mod tests {
         let var = |im: &RgbaImage| {
             let n = (im.width() * im.height()) as f64;
             let mean = im.pixels().map(|p| p.0[0] as f64).sum::<f64>() / n;
-            im.pixels().map(|p| (p.0[0] as f64 - mean).powi(2)).sum::<f64>() / n
+            im.pixels()
+                .map(|p| (p.0[0] as f64 - mean).powi(2))
+                .sum::<f64>()
+                / n
         };
         assert!(imgs.iter().all(|i| i.dimensions() == (128, 96)));
         assert!(var(&imgs[0]) > var(&imgs[1]) && var(&imgs[1]) > var(&imgs[2]));
@@ -773,17 +862,36 @@ mod tests {
     fn smoke_build_frame() {
         let t = Instant::now();
         let n = 5;
-        let frame = build_frame(BuildParams { blur: 30, levels: n, dim: 20 }).expect("build_frame");
-        println!("frame {}x{} origin ({},{}) levels {} in {:?}", frame.width, frame.height, frame.origin_x, frame.origin_y, frame.levels.len(), t.elapsed());
+        let frame = build_frame(BuildParams {
+            blur: 30,
+            levels: n,
+            dim: 20,
+        })
+        .expect("build_frame");
+        println!(
+            "frame {}x{} origin ({},{}) levels {} in {:?}",
+            frame.width,
+            frame.height,
+            frame.origin_x,
+            frame.origin_y,
+            frame.levels.len(),
+            t.elapsed()
+        );
         assert_eq!(frame.levels.len(), n);
         std::fs::create_dir_all("target").unwrap();
-        for (idx, name) in [(n - 1, "target/blurwall_frame_test.png"), (0, "target/blurwall_frame_level1.png")] {
+        for (idx, name) in [
+            (n - 1, "target/blurwall_frame_test.png"),
+            (0, "target/blurwall_frame_level1.png"),
+        ] {
             let mut rgba = frame.levels[idx].clone();
             assert_eq!(rgba.len(), frame.width as usize * frame.height as usize * 4);
             for px in rgba.chunks_exact_mut(4) {
                 px.swap(0, 2);
             }
-            RgbaImage::from_raw(frame.width, frame.height, rgba).unwrap().save(name).unwrap();
+            RgbaImage::from_raw(frame.width, frame.height, rgba)
+                .unwrap()
+                .save(name)
+                .unwrap();
         }
     }
 }

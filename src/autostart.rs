@@ -6,9 +6,9 @@ use std::path::Path;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
 };
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -32,7 +32,9 @@ fn matches_exe(reg_value: &str, exe: &Path) -> bool {
 
 /// Is the Run value set to *this* exe?
 pub fn is_enabled() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     let mut key = HKEY::default();
     // SAFETY: valid static key name and out pointer.
     let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_QUERY_VALUE, &mut key) };
@@ -93,7 +95,11 @@ pub fn set_enabled(on: bool) -> Result<(), String> {
             unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
         // SAFETY: key is open with KEY_SET_VALUE.
         let r = unsafe { RegSetValueExW(key, VALUE_NAME, None, REG_SZ, Some(bytes)) };
-        if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("RegSetValueExW failed: {}", r.0)) }
+        if r == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW failed: {}", r.0))
+        }
     } else {
         // SAFETY: key is open with KEY_SET_VALUE.
         let r = unsafe { RegDeleteValueW(key, VALUE_NAME) };

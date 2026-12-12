@@ -118,10 +118,8 @@ fn render(size: u32, style: &Style) -> RgbaImage {
 
                     // Diagonal gradient.
                     let t = ((x + y) / (2.0 * s)).clamp(0.0, 1.0);
-                    let mut c = [0.0f32; 3];
-                    for k in 0..3 {
-                        c[k] = style.from[k] + (style.to[k] - style.from[k]) * t;
-                    }
+                    let mut c: [f32; 3] =
+                        std::array::from_fn(|k| style.from[k] + (style.to[k] - style.from[k]) * t);
 
                     // Soft teal glow blob.
                     let dx = x - center;
@@ -188,8 +186,16 @@ fn write_ico(path: &Path, images: &[RgbaImage]) -> usize {
     let mut offset = 6 + 16 * images.len() as u32;
     for (img, png) in images.iter().zip(&pngs) {
         // Width/height byte: 0 means 256.
-        let w = if img.width() >= 256 { 0 } else { img.width() as u8 };
-        let h = if img.height() >= 256 { 0 } else { img.height() as u8 };
+        let w = if img.width() >= 256 {
+            0
+        } else {
+            img.width() as u8
+        };
+        let h = if img.height() >= 256 {
+            0
+        } else {
+            img.height() as u8
+        };
         out.push(w);
         out.push(h);
         out.push(0); // colour count (0 = no palette)

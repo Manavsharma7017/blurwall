@@ -22,6 +22,9 @@ Each entry: what was decided, who decided (you = the user, Claude = my call), an
 | P14 | Settings window with everything (Blur, Dim, Blur when, Animation, Enabled, Start with Windows), custom-painted in your palette #2E2C2F #475B63 #729B79 #BACDB0 #F3E8EE: charcoal bg + title bar, card = charcoal tinted toward slate (#34383C), slate tracks/borders, sage accent, light-sage hover + secondary text, off-white text | you chose "everything" + palette (replaced the earlier navy/teal one); exact role mapping is Claude's call | One place for settings |
 | P15 | Icon in your palette: slate→charcoal gradient (#475B63→#2E2C2F), sage (#729B79) glow with an off-white core and faint light-sage rim; grey-glow disabled variant | you | Matches the app |
 | P16 | Slider changes rebuild the blur 150 ms after the last change (crossfade) and are saved then | Claude | No rebuild/file write per drag tick |
+| P17 | Ignored apps: matched by lowercase exe name (process image), stored as `ignore=a.exe;b.exe`; picked in Settings from the apps open right now; ignored foreground app in Focused mode = no change | you picked it; UI + matching are Claude's call | Lets widgets/bars/players not trigger the blur |
+| P18 | Pause during fullscreen apps (default on): while SHQueryUserNotificationState reports D3D-fullscreen/presentation/busy, or the foreground real app is borderless and covers its monitor, blur state is frozen and frame rebuilds are deferred until it ends | you picked it; detection + default are Claude's call | No work or visual changes during games/videos |
+| P19 | CI on every branch push and PR: fmt --check, clippy -D warnings, tests, release build (windows-latest) | you picked it | Catch breakage before tagging a release |
 
 ## Technical
 

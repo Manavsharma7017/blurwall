@@ -88,7 +88,7 @@ virtual-screen origin with `ScreenToClient(parent)`.
 | `settings.rs` | themed Settings window (custom-painted, GDI+ AA shapes) | `open()`, `close()`, `is_open()`, `refresh()` |
 | `autostart.rs` | Start with Windows (HKCU Run key) | `is_enabled()`, `set_enabled()` |
 | `overlay.rs` | the blur window, paint, fades | `create()`, `destroy()`, `is_alive()`, `hwnd()`, `set_frame()`, `set_visible()`, `set_animation()`, `reposition()` |
-| `detect.rs` | event hooks + window filtering | `Hooks` (unhooks on Drop), `install()`, `evaluate(mode, own)`, `is_real_app_window()` |
+| `detect.rs` | event hooks + window filtering, ignored apps, fullscreen detection | `Hooks` (unhooks on Drop), `install()`, `evaluate(mode, own, ignore)`, `is_real_app_window()`, `open_app_names()`, `fullscreen_app_active()` |
 
 ## Blur modes
 

@@ -62,3 +62,11 @@ Rules for all workers
 | Blur/Dim 0–100% + migration | Sonnet | `src/config.rs`, `src/wallpaper.rs` |
 | Themed Settings window, slim tray menu | Sonnet | `src/settings.rs`, `src/main.rs` |
 | Integration, preview review, docs | Opus | — |
+
+## Round 4 (2026-12-12)
+| Task | Owner | File(s) |
+|---|---|---|
+| Ignored apps + fullscreen pause logic | Sonnet | `src/config.rs`, `src/detect.rs`, `src/main.rs` |
+| Settings UI: pause switch, ignored-apps list | Sonnet | `src/settings.rs` |
+| CI workflow + badge | Haiku | `.github/workflows/ci.yml`, `README.md` |
+| fmt/clippy clean-up, integration, docs | Opus | — |

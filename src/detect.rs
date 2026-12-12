@@ -10,23 +10,30 @@
 //! Callbacks arrive on the thread that installed the hooks (it must pump messages).
 
 use crate::config::BlurMode;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed, SetTimer, CHILDID_SELF,
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetTimer,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
+    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 thread_local! {
@@ -34,6 +41,56 @@ thread_local! {
     static CONTROLLER: Cell<isize> = const { Cell::new(0) };
     /// Last (mode, decision) logged by `evaluate`.
     static LAST_LOGGED: Cell<Option<(BlurMode, Option<bool>)>> = const { Cell::new(None) };
+    /// pid -> lowercase exe file name cache (cleared when it grows past `PID_CACHE_MAX`).
+    static PID_NAMES: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+}
+
+const PID_CACHE_MAX: usize = 256;
+
+/// Lowercase exe file name of the process owning `hwnd` (cached per pid).
+fn process_name(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    // SAFETY: valid out-pointer; tolerates stale handles (pid stays 0).
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    if let Some(n) = PID_NAMES.with(|c| c.borrow().get(&pid).cloned()) {
+        return Some(n);
+    }
+    // SAFETY: OpenProcess returns an owned handle that is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is valid for `len` UTF-16 units; `len` is updated to the length written.
+    let r = unsafe {
+        QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    // SAFETY: `h` was opened above and is closed exactly once.
+    let _ = unsafe { CloseHandle(h) };
+    r.ok()?;
+    let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    let name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    PID_NAMES.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= PID_CACHE_MAX {
+            m.clear();
+        }
+        m.insert(pid, name.clone());
+    });
+    Some(name)
+}
+
+/// True when `ignore` is non-empty and the window's process exe is listed in it.
+fn is_ignored(hwnd: HWND, ignore: &[String]) -> bool {
+    !ignore.is_empty() && process_name(hwnd).is_some_and(|n| ignore.contains(&n))
 }
 
 /// Owns the installed hooks; unhooks all of them on Drop.
@@ -71,7 +128,9 @@ pub fn install(controller: HWND) -> Result<Hooks, String> {
         };
         if h.0.is_null() {
             // `hooks` drops here and unhooks the ones already installed.
-            return Err(format!("SetWinEventHook failed for events {min:#x}..={max:#x}"));
+            return Err(format!(
+                "SetWinEventHook failed for events {min:#x}..={max:#x}"
+            ));
         }
         hooks.hooks.push(h);
     }
@@ -154,8 +213,9 @@ fn is_desktop_class(class: &str) -> bool {
 /// - AnyWindow → Some(any real app window, via EnumWindows)
 /// - MaximizedOnly → Some(any real app window that IsZoomed or whose rect covers its monitor's rect
 ///   (MonitorFromWindow + GetMonitorInfoW))
-pub fn evaluate(mode: BlurMode, own: &[HWND]) -> Option<bool> {
+pub fn evaluate(mode: BlurMode, own: &[HWND], ignore: &[String]) -> Option<bool> {
     let mut matched: Option<HWND> = None;
+    let mut skipped: Option<HWND> = None;
     let result = match mode {
         BlurMode::Always => Some(true),
         BlurMode::Focused => {
@@ -171,25 +231,37 @@ pub fn evaluate(mode: BlurMode, own: &[HWND]) -> Option<bool> {
                 {
                     Some(false)
                 } else if is_real_app_window(fg, own) {
-                    matched = Some(fg);
-                    Some(true)
+                    if is_ignored(fg, ignore) {
+                        skipped = Some(fg);
+                        None
+                    } else {
+                        matched = Some(fg);
+                        Some(true)
+                    }
                 } else {
                     None
                 }
             }
         }
         BlurMode::AnyWindow => {
-            matched = find_window(own, false);
+            (matched, skipped) = find_window(own, ignore, false);
             Some(matched.is_some())
         }
         BlurMode::MaximizedOnly => {
-            matched = find_window(own, true);
+            (matched, skipped) = find_window(own, ignore, true);
             Some(matched.is_some())
         }
     };
     // Only log when the decision changes, so the debug console stays readable.
     let changed = LAST_LOGGED.with(|c| c.replace(Some((mode, result))) != Some((mode, result)));
     if cfg!(debug_assertions) && changed {
+        if let Some(h) = skipped {
+            log!(
+                "detect: ignoring app window class={:?} title={:?}",
+                class_name(h),
+                window_title(h)
+            );
+        }
         match matched {
             Some(h) => log!(
                 "detect: {mode:?} -> {result:?} (match class={:?} title={:?})",
@@ -204,20 +276,33 @@ pub fn evaluate(mode: BlurMode, own: &[HWND]) -> Option<bool> {
 
 struct EnumCtx<'a> {
     own: &'a [HWND],
+    ignore: &'a [String],
     maximized_only: bool,
     found: Option<HWND>,
+    /// First ignored window that would otherwise have matched (for logging).
+    skipped: Option<HWND>,
 }
 
 /// First real app window (optionally also maximized / monitor-covering), via EnumWindows.
-fn find_window(own: &[HWND], maximized_only: bool) -> Option<HWND> {
-    let mut ctx = EnumCtx { own, maximized_only, found: None };
+fn find_window(
+    own: &[HWND],
+    ignore: &[String],
+    maximized_only: bool,
+) -> (Option<HWND>, Option<HWND>) {
+    let mut ctx = EnumCtx {
+        own,
+        ignore,
+        maximized_only,
+        found: None,
+        skipped: None,
+    };
     // SAFETY: `ctx` outlives the synchronous EnumWindows call; the callback only casts the
     // LPARAM back to `*mut EnumCtx`. An early FALSE return makes EnumWindows report an error,
     // which is expected and ignored.
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
-    ctx.found
+    (ctx.found, ctx.skipped)
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -226,10 +311,90 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if is_real_app_window(hwnd, ctx.own)
         && (!ctx.maximized_only || is_maximized_or_fullscreen(hwnd))
     {
+        if is_ignored(hwnd, ctx.ignore) {
+            ctx.skipped.get_or_insert(hwnd);
+            return BOOL(1);
+        }
         ctx.found = Some(hwnd);
         return BOOL(0);
     }
     BOOL(1)
+}
+
+struct NamesCtx<'a> {
+    own: &'a [HWND],
+    names: Vec<String>,
+}
+
+unsafe extern "system" fn names_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the pointer to the NamesCtx owned by open_app_names, valid during the call.
+    let ctx = unsafe { &mut *(lparam.0 as *mut NamesCtx) };
+    if is_real_app_window(hwnd, ctx.own) {
+        if let Some(n) = process_name(hwnd) {
+            ctx.names.push(n);
+        }
+    }
+    BOOL(1)
+}
+
+/// Sorted, unique, lowercase exe file names of currently open real app windows, excluding `own`.
+pub fn open_app_names(own: &[HWND]) -> Vec<String> {
+    let mut ctx = NamesCtx {
+        own,
+        names: Vec::new(),
+    };
+    // SAFETY: `ctx` outlives the synchronous EnumWindows call; the callback only casts the LPARAM
+    // back to `*mut NamesCtx`.
+    unsafe {
+        let _ = EnumWindows(Some(names_proc), LPARAM(&mut ctx as *mut NamesCtx as isize));
+    }
+    ctx.names.sort();
+    ctx.names.dedup();
+    ctx.names
+}
+
+/// True when a fullscreen app (game / video / presentation) is in front: the shell reports
+/// D3D-fullscreen, presentation mode or busy, or the foreground window is a real app window that
+/// covers its whole monitor without being a merely maximized captioned window.
+pub fn fullscreen_app_active() -> bool {
+    // SAFETY: plain query with no arguments.
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
+        if state == QUNS_RUNNING_D3D_FULL_SCREEN
+            || state == QUNS_PRESENTATION_MODE
+            || state == QUNS_BUSY
+        {
+            return true;
+        }
+    }
+    // SAFETY: no preconditions.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || !is_real_app_window(fg, &[]) {
+        return false;
+    }
+    // SAFETY: plain Win32 queries with valid out-pointers on a possibly stale handle.
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(fg, &mut wr).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        let covers =
+            wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom;
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+        covers && (!has_caption || !IsZoomed(fg).as_bool())
+    }
 }
 
 fn is_maximized_or_fullscreen(hwnd: HWND) -> bool {
@@ -290,8 +455,13 @@ pub fn is_real_app_window(hwnd: HWND, own: &[HWND]) -> bool {
             return false;
         }
         let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4)
-            .is_ok()
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            4,
+        )
+        .is_ok()
             && cloaked != 0
         {
             return false;
@@ -333,7 +503,14 @@ mod tests {
         ] {
             assert!(is_excluded_class(c), "{c}");
         }
-        for c in ["", "progman", "Notepad", "Chrome_WidgetWin_1", "Progman ", "ApplicationFrameWindow"] {
+        for c in [
+            "",
+            "progman",
+            "Notepad",
+            "Chrome_WidgetWin_1",
+            "Progman ",
+            "ApplicationFrameWindow",
+        ] {
             assert!(!is_excluded_class(c), "{c}");
         }
     }
@@ -364,7 +541,14 @@ mod tests {
             BlurMode::AnyWindow,
             BlurMode::MaximizedOnly,
         ] {
-            println!("{m:?} => {:?}", evaluate(m, &[]));
+            println!("{m:?} => {:?}", evaluate(m, &[], &[]));
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn print_apps_and_fullscreen() {
+        println!("open_app_names = {:?}", open_app_names(&[]));
+        println!("fullscreen_app_active = {}", fullscreen_app_active());
     }
 }
