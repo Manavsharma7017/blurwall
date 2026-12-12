@@ -253,9 +253,9 @@ fn compute_layout(dpi: u32, n_rows: usize) -> Layout {
         hit: add,
         ring: add,
     };
-    for k in 0..n_rows {
+    for (k, row) in l.rows.iter_mut().enumerate().take(n_rows) {
         let y = LIST_TOP + k as i32 * ROW_H;
-        l.rows[k] = Row {
+        *row = Row {
             name: rc(x0, y, x1 - 40, y + ROW_H, dpi),
             x: rc(x1 - 26, y + 2, x1 - 2, y + ROW_H - 2, dpi),
         };
