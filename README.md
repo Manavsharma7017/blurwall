@@ -2,13 +2,35 @@
 
 blurwall is a small Windows 10/11 tray utility that blurs the wallpaper behind your desktop icons while app windows are open. When the desktop is clear again, the sharp wallpaper fades back in. Transitions take about 250 ms (see Animation), and the blur sits between the wallpaper and the icons, so the icons stay sharp.
 
-## Requirements
+## Download (no Rust needed)
+
+Grab the latest `blurwall-<version>-windows-x64.exe` (or the `.zip`) from the
+[Releases page](https://github.com/Manavsharma7017/blurwall/releases/latest) and run it. There's
+nothing to install, and it needs only Windows 10 or 11 (64-bit). The exe isn't code-signed, so
+SmartScreen may warn the first time: click **More info → Run anyway**. `SHA256SUMS.txt` on the
+release lets you verify the download.
+
+## Making a release (maintainers)
+
+Bump `version` in `Cargo.toml`, commit, then tag and push:
+
+```
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+GitHub Actions (`.github/workflows/release.yml`) runs the tests, builds the exe with a statically
+linked C runtime, and publishes the release with the exe, a zip, and checksums.
+
+## Building from source
+
+### Requirements
 
 - Windows 10 or 11
 - Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Install with `rustup default stable-x86_64-pc-windows-msvc`.
 - Visual Studio Build Tools with the "Desktop development with C++" workload (provides the MSVC linker and the Windows SDK).
 
-## Build
+### Build
 
 ```
 cargo build            # debug build; shows a log console

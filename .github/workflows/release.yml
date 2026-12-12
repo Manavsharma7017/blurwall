@@ -1,0 +1,60 @@
+name: Release
+
+# Push a tag like v0.1.0 to build blurwall.exe on Windows and publish a GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev" }
+          New-Item -ItemType Directory -Force dist, pkg | Out-Null
+          Copy-Item target\release\blurwall.exe pkg\
+          Copy-Item README.md pkg\
+          Copy-Item target\release\blurwall.exe "dist\blurwall-$ver-windows-x64.exe"
+          Compress-Archive -Path pkg\* -DestinationPath "dist\blurwall-$ver-windows-x64.zip"
+          Get-ChildItem dist | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content dist\SHA256SUMS.txt
+          Get-ChildItem dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blurwall-windows-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ## Download
+            - **blurwall-${{ github.ref_name }}-windows-x64.exe** — just download and run it (no install, no Rust needed).
+            - **blurwall-${{ github.ref_name }}-windows-x64.zip** — the same exe plus the README.
+
+            Requires Windows 10 or 11 (64-bit). The exe isn't code-signed, so Windows SmartScreen may warn
+            the first time: click **More info → Run anyway**.
+
+            Runs in the system tray — right-click the icon for Blur mode, Blur intensity, Animation, and Exit.
