@@ -1,0 +1,539 @@
+//! blurwall — blurs the desktop wallpaper while app windows are open.
+//!
+//! main.rs owns: logging macro, shared message/timer ids, single-instance mutex, the hidden
+//! top-level controller window (NOT HWND_MESSAGE — it must receive broadcasts), the tray icon and
+//! its menu, app state, and the message loop. See docs/architecture.md.
+//!
+//! Controller responsibilities:
+//! - startup: mutex "Local\\blurwall-single-instance" (exit quietly if it already exists),
+//!   Config::load, register TaskbarCreated (RegisterWindowMessageW), create controller window,
+//!   add tray icon (NIF_MESSAGE|NIF_ICON|NIF_TIP, uCallbackMessage = WM_APP_TRAY, stock
+//!   IDI_APPLICATION icon, tip "blurwall"), attach (desktop::find_target + overlay::create),
+//!   overlay::set_animation, install detect hooks, request a frame (wallpaper::spawn_build), evaluate once.
+//! - WM_APP_TRAY with WM_RBUTTONUP/WM_CONTEXTMENU: popup menu
+//!     [✓] Enabled
+//!     Blur mode ▸ (radio: BlurMode::ALL labels)
+//!     Blur intensity ▸ (radio: Intensity::ALL labels)
+//!     Animation ▸ (radio: Animation::ALL labels: Smooth / Fade only / Off)
+//!     ─────
+//!     Exit
+//!   (SetForegroundWindow before TrackPopupMenu, PostMessage WM_NULL after.) Changes → save config,
+//!   intensity or animation change → new frame request (level count depends on the animation),
+//!   then re-evaluate (animation also calls overlay::set_animation).
+//! - TIMER_DEBOUNCE: KillTimer, then apply(detect::evaluate(mode, own)).
+//!   Effective visibility = enabled && result (None → keep last). overlay::set_visible.
+//! - WM_APP_FRAME_READY: Box::from_raw the Frame; drop it if wParam generation < latest requested;
+//!   else overlay::set_frame.
+//! - WM_SETTINGCHANGE with wParam == SPI_SETDESKWALLPAPER → new frame request (+ reattach if
+//!   !overlay::is_alive()).
+//! - WM_DISPLAYCHANGE / WM_DPICHANGED → find_target again, overlay::reposition (or create if dead),
+//!   new frame request.
+//! - TaskbarCreated → re-add tray icon, find_target + overlay::create, new frame request,
+//!   re-evaluate.
+//! - Attach failure: log the error (desktop::find_target already dumped the tree); keep running;
+//!   retry on the next display/settings/TaskbarCreated event.
+//! - Exit (menu): drop Hooks, overlay::destroy, remove tray icon, DestroyWindow → PostQuitMessage.
+//!   Also clean up on WM_ENDSESSION.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+/// Log to stderr in debug builds; compiled out in release.
+macro_rules! log {
+    ($($arg:tt)*) => {
+        if cfg!(debug_assertions) {
+            eprintln!("[blurwall] {}", format_args!($($arg)*));
+        }
+    };
+}
+
+mod config;
+mod desktop;
+mod detect;
+mod overlay;
+mod wallpaper;
+
+use std::cell::{Cell, RefCell};
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use config::{Animation, BlurMode, Config, Intensity};
+
+const ID_ENABLED: usize = 100;
+const ID_MODE_BASE: usize = 200;
+const ID_INTENSITY_BASE: usize = 300;
+const ID_ANIMATION_BASE: usize = 400;
+const ID_EXIT: usize = 900;
+
+/// Tray icon callback message.
+pub const WM_APP_TRAY: u32 = WM_APP + 1;
+
+/// Blur worker → controller: wParam = generation (u64 as usize), lParam = *mut wallpaper::Frame.
+pub const WM_APP_FRAME_READY: u32 = WM_APP + 2;
+
+/// Controller timer: debounce after window events.
+pub const TIMER_DEBOUNCE: usize = 1;
+pub const DEBOUNCE_MS: u32 = 100;
+/// Overlay timer: fade/crossfade animation tick.
+pub const TIMER_FADE: usize = 2;
+pub const FADE_TICK_MS: u32 = 16;
+
+/// Number of blur levels built in Smooth mode (other modes build one).
+const SMOOTH_LEVELS: usize = 5;
+
+/// Tray icon id (NOTIFYICONDATAW::uID).
+pub const TRAY_ID: u32 = 1;
+
+
+struct App {
+    config: Config,
+    hooks: Option<detect::Hooks>,
+    target: Option<desktop::Target>,
+    controller: HWND,
+    generation: u64,
+    last_visible: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static CLEANED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with the app state borrowed. Never call Win32 / overlay / desktop inside `f`.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+fn controller() -> Option<HWND> {
+    with_app(|a| a.controller)
+}
+
+fn tray_data(hwnd: HWND, enabled: bool) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        ..Default::default()
+    };
+    // SAFETY: stock icon load; no instance needed.
+    if let Ok(icon) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
+        nid.hIcon = icon;
+    }
+    let tip = if enabled { "blurwall" } else { "blurwall (disabled)" };
+    for (i, c) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = c;
+    }
+    nid
+}
+
+fn tray_op(op: NOTIFY_ICON_MESSAGE) {
+    let Some((hwnd, enabled)) = with_app(|a| (a.controller, a.config.enabled)) else {
+        return;
+    };
+    let nid = tray_data(hwnd, enabled);
+    // SAFETY: nid is fully initialised and outlives the call.
+    let ok = unsafe { Shell_NotifyIconW(op, &nid) };
+    if !ok.as_bool() {
+        log!("Shell_NotifyIconW failed");
+    }
+}
+
+
+fn attach() {
+    let screen = desktop::virtual_screen_rect();
+    match desktop::find_target() {
+        Ok(t) => {
+            log!("attaching ({:?} layout) parent={:?} below={:?}", t.layout, t.parent, t.insert_after);
+            let same_parent = with_app(|a| a.target.map(|o| o.parent == t.parent)).flatten() == Some(true);
+            if overlay::is_alive() && same_parent {
+                overlay::reposition(&t, screen);
+            } else if let Err(e) = overlay::create(&t, screen) {
+                log!("overlay::create failed: {e}");
+            }
+            with_app(|a| a.target = Some(t));
+        }
+        Err(e) => log!("find_target failed: {e}"),
+    }
+}
+
+fn request_frame() {
+    let Some((hwnd, generation, intensity, animation)) = with_app(|a| {
+        a.generation += 1;
+        (a.controller, a.generation, a.config.intensity, a.config.animation)
+    }) else {
+        return;
+    };
+    let levels = if animation == Animation::Smooth { SMOOTH_LEVELS } else { 1 };
+    wallpaper::spawn_build(hwnd, generation, intensity, levels);
+}
+
+fn reevaluate() {
+    let Some((hwnd, mode)) = with_app(|a| (a.controller, a.config.mode)) else {
+        return;
+    };
+    let mut own = vec![hwnd];
+    if let Some(o) = overlay::hwnd() {
+        own.push(o);
+    }
+    let result = detect::evaluate(mode, &own);
+    let visible = with_app(|a| {
+        if let Some(v) = result {
+            a.last_visible = v;
+        }
+        a.config.enabled && a.last_visible
+    });
+    if let Some(v) = visible {
+        overlay::set_visible(v);
+    }
+}
+
+fn cleanup() {
+    if CLEANED.with(|c| c.replace(true)) {
+        return;
+    }
+    let hooks = with_app(|a| a.hooks.take()).flatten();
+    drop(hooks);
+    overlay::destroy();
+    tray_op(NIM_DELETE);
+    if let Some(h) = controller() {
+        // SAFETY: destroying our own window from its own thread.
+        let _ = unsafe { DestroyWindow(h) };
+    }
+}
+
+fn save_config() {
+    if let Some(c) = with_app(|a| a.config) {
+        c.save();
+    }
+}
+
+fn append_radio_submenu<T: Copy + PartialEq>(
+    menu: HMENU,
+    title: &str,
+    base: usize,
+    items: &[T],
+    labels: impl Fn(T) -> &'static str,
+    current: T,
+) {
+    // SAFETY: plain menu construction on valid handles.
+    unsafe {
+        let Ok(sub) = CreatePopupMenu() else { return };
+        let mut cur = 0usize;
+        for (i, it) in items.iter().enumerate() {
+            let _ = AppendMenuW(sub, MF_STRING, base + i, &HSTRING::from(labels(*it)));
+            if *it == current {
+                cur = i;
+            }
+        }
+        let _ = CheckMenuRadioItem(
+            sub,
+            base as u32,
+            (base + items.len() - 1) as u32,
+            (base + cur) as u32,
+            MF_BYCOMMAND.0,
+        );
+        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, &HSTRING::from(title));
+    }
+}
+
+fn show_menu() {
+    let Some((hwnd, cfg)) = with_app(|a| (a.controller, a.config)) else {
+        return;
+    };
+    // SAFETY: all handles are created here or owned by us; no app borrow is held.
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let flags = if cfg.enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags, ID_ENABLED, w!("Enabled"));
+        append_radio_submenu(menu, "Blur mode", ID_MODE_BASE, &BlurMode::ALL, |m| m.label(), cfg.mode);
+        append_radio_submenu(
+            menu,
+            "Blur intensity",
+            ID_INTENSITY_BASE,
+            &Intensity::ALL,
+            |i| i.label(),
+            cfg.intensity,
+        );
+        append_radio_submenu(
+            menu,
+            "Animation",
+            ID_ANIMATION_BASE,
+            &Animation::ALL,
+            |a| a.label(),
+            cfg.animation,
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let r = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        r.0 as usize
+    };
+    handle_command(cmd);
+}
+
+fn toggle_enabled() {
+    with_app(|a| a.config.enabled = !a.config.enabled);
+    save_config();
+    tray_op(NIM_MODIFY);
+    reevaluate();
+}
+
+fn handle_command(id: usize) {
+    match id {
+        0 => {}
+        ID_ENABLED => toggle_enabled(),
+        ID_EXIT => cleanup(),
+        _ if (ID_MODE_BASE..ID_MODE_BASE + BlurMode::ALL.len()).contains(&id) => {
+            let m = BlurMode::ALL[id - ID_MODE_BASE];
+            with_app(|a| a.config.mode = m);
+            save_config();
+            reevaluate();
+        }
+        _ if (ID_INTENSITY_BASE..ID_INTENSITY_BASE + Intensity::ALL.len()).contains(&id) => {
+            let i = Intensity::ALL[id - ID_INTENSITY_BASE];
+            with_app(|a| a.config.intensity = i);
+            save_config();
+            request_frame();
+            reevaluate();
+        }
+        _ if (ID_ANIMATION_BASE..ID_ANIMATION_BASE + Animation::ALL.len()).contains(&id) => {
+            let a = Animation::ALL[id - ID_ANIMATION_BASE];
+            with_app(|app| app.config.animation = a);
+            save_config();
+            overlay::set_animation(a);
+            request_frame();
+            reevaluate();
+        }
+        _ => {}
+    }
+}
+
+fn on_frame_ready(wparam: WPARAM, lparam: LPARAM) {
+    let ptr = lparam.0 as *mut wallpaper::Frame;
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: the worker sent ownership of a Box<Frame> via lParam; we free it exactly once here.
+    let frame = unsafe { Box::from_raw(ptr) };
+    let latest = with_app(|a| a.generation).unwrap_or(0);
+    if (wparam.0 as u64) < latest {
+        return; // stale; dropped
+    }
+    // Show it anyway (better than nothing), but if the virtual screen moved/resized since the
+    // worker started (display change raced the build), ask for a frame that matches.
+    let vs = desktop::virtual_screen_rect();
+    let mismatched = frame.origin_x != vs.left
+        || frame.origin_y != vs.top
+        || frame.width as i32 != vs.right - vs.left
+        || frame.height as i32 != vs.bottom - vs.top;
+    log!(
+        "frame {} ready: {}x{} at ({},{}){}",
+        wparam.0,
+        frame.width,
+        frame.height,
+        frame.origin_x,
+        frame.origin_y,
+        if mismatched { " — virtual screen changed, rebuilding" } else { "" }
+    );
+    overlay::set_frame(*frame);
+    if mismatched {
+        request_frame();
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let tb = TASKBAR_CREATED.with(|c| c.get());
+    if tb != 0 && msg == tb {
+        tray_op(NIM_ADD);
+        attach();
+        request_frame();
+        reevaluate();
+        return LRESULT(0);
+    }
+    match msg {
+        WM_APP_TRAY => {
+            let ev = (lparam.0 as u32) & 0xFFFF;
+            match ev {
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(),
+                WM_LBUTTONDBLCLK => toggle_enabled(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_DEBOUNCE {
+                // SAFETY: killing our own timer.
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_DEBOUNCE) };
+                reevaluate();
+                LRESULT(0)
+            } else {
+                // SAFETY: default processing.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_APP_FRAME_READY => {
+            on_frame_ready(wparam, lparam);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                if !overlay::is_alive() {
+                    attach();
+                }
+                request_frame();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            attach();
+            request_frame();
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                cleanup();
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: ends the message loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: default processing.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn create_controller(hinstance: HINSTANCE) -> Option<HWND> {
+    let class = w!("blurwall_controller");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinstance,
+        lpszClassName: class,
+        ..Default::default()
+    };
+    // SAFETY: wc is fully initialised; wndproc has the right ABI.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        log!("RegisterClassExW failed");
+        return None;
+    }
+    // SAFETY: class registered above; top-level hidden window.
+    match unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!("blurwall"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        Ok(h) => Some(h),
+        Err(e) => {
+            log!("CreateWindowExW failed: {e}");
+            None
+        }
+    }
+}
+
+fn main() {
+    log!("starting");
+
+    // SAFETY: named mutex for single-instance; handle intentionally kept until process exit.
+    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\blurwall-single-instance")) };
+    // SAFETY: reads thread-local last error immediately after the call.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        log!("already running");
+        return;
+    }
+
+    let config = Config::load();
+    let animation = config.animation;
+    // SAFETY: registering a window message by name.
+    let tb = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.with(|c| c.set(tb));
+
+    // SAFETY: null module name = current exe.
+    let hinstance = match unsafe { GetModuleHandleW(None) } {
+        Ok(h) => HINSTANCE(h.0),
+        Err(e) => {
+            log!("GetModuleHandleW failed: {e}");
+            return;
+        }
+    };
+    let Some(hwnd) = create_controller(hinstance) else { return };
+
+    APP.with(|c| {
+        *c.borrow_mut() = Some(App {
+            config,
+            hooks: None,
+            target: None,
+            controller: hwnd,
+            generation: 0,
+            last_visible: false,
+        });
+    });
+
+    // SAFETY: allow TaskbarCreated through UIPI when elevated; failure is harmless.
+    let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, tb, MSGFLT_ALLOW, None) };
+
+    tray_op(NIM_ADD);
+    attach();
+    match detect::install(hwnd) {
+        Ok(h) => {
+            with_app(|a| a.hooks = Some(h));
+        }
+        Err(e) => log!("detect::install failed: {e}"),
+    }
+    overlay::set_animation(animation);
+    request_frame();
+    reevaluate();
+
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: standard message loop on the thread that owns the windows.
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if r.0 <= 0 {
+            break; // 0 = WM_QUIT, -1 = error
+        }
+        // SAFETY: msg was filled by GetMessageW.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    cleanup();
+}
