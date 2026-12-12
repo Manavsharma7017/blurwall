@@ -56,14 +56,15 @@ use crate::config::{Animation, BlurMode, Config};
 // ---------------------------------------------------------------- palette
 
 type Rgb = (u8, u8, u8);
-const BG: Rgb = (0x0B, 0x13, 0x2B);
-const PANEL: Rgb = (0x1C, 0x25, 0x41);
-const TRACK: Rgb = (0x3A, 0x50, 0x6B);
-const ACCENT: Rgb = (0x5B, 0xC0, 0xBE);
-const ACCENT_HI: Rgb = (0x8F, 0xDA, 0xD8);
-const TEXT: Rgb = (0xE6, 0xED, 0xF3);
-const TEXT2: Rgb = (0x9F, 0xB1, 0xC5);
-const DIVIDER: Rgb = (0x2B, 0x3A, 0x5C);
+// User palette: #2E2C2F #475B63 #729B79 #BACDB0 #F3E8EE.
+const BG: Rgb = (0x2E, 0x2C, 0x2F); // charcoal
+const PANEL: Rgb = (0x34, 0x38, 0x3C); // charcoal tinted 25% toward #475B63
+const TRACK: Rgb = (0x47, 0x5B, 0x63); // slate
+const ACCENT: Rgb = (0x72, 0x9B, 0x79); // sage
+const ACCENT_HI: Rgb = (0xBA, 0xCD, 0xB0); // light sage (hover / active)
+const TEXT: Rgb = (0xF3, 0xE8, 0xEE); // off-white
+const TEXT2: Rgb = (0xBA, 0xCD, 0xB0); // light sage (secondary text)
+const DIVIDER: Rgb = (0x3A, 0x43, 0x49); // charcoal/slate 50% mix
 
 fn cref(c: Rgb) -> COLORREF {
     COLORREF(u32::from(c.0) | (u32::from(c.1) << 8) | (u32::from(c.2) << 16))

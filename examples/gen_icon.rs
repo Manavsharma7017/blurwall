@@ -17,12 +17,12 @@ const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 const SUPERSAMPLE: u32 = 4;
 
 // Palette (hex -> RGB).
-const NAVY: [f32; 3] = [28.0, 37.0, 65.0]; // #1C2541
-const DEEP: [f32; 3] = [11.0, 19.0, 43.0]; // #0B132B
-const SLATE: [f32; 3] = [58.0, 80.0, 107.0]; // #3A506B
-const TEAL: [f32; 3] = [91.0, 192.0, 190.0]; // #5BC0BE
-const CORE_WHITE: [f32; 3] = [223.0, 247.0, 246.0]; // #DFF7F6
-const SLATE_GREY: [f32; 3] = [138.0, 155.0, 176.0]; // #8A9BB0
+const SLATE: [f32; 3] = [71.0, 91.0, 99.0]; // #475B63
+const CHARCOAL: [f32; 3] = [46.0, 44.0, 47.0]; // #2E2C2F
+const SAGE: [f32; 3] = [114.0, 155.0, 121.0]; // #729B79
+const LIGHT_SAGE: [f32; 3] = [186.0, 205.0, 176.0]; // #BACDB0
+const OFF_WHITE: [f32; 3] = [243.0, 232.0, 238.0]; // #F3E8EE
+const GREY: [f32; 3] = [143.0, 138.0, 141.0]; // desaturated, for the disabled icon
 
 /// How one icon variant is painted.
 struct Style {
@@ -39,19 +39,19 @@ struct Style {
 }
 
 const NORMAL: Style = Style {
-    from: NAVY,
-    to: DEEP,
-    glow: TEAL,
+    from: SLATE,
+    to: CHARCOAL,
+    glow: SAGE,
     glow_peak: 0.95,
-    core: Some((CORE_WHITE, 0.85)),
-    border: Some((SLATE, 0.40)),
+    core: Some((OFF_WHITE, 0.75)),
+    border: Some((LIGHT_SAGE, 0.22)),
 };
 
 const DISABLED: Style = Style {
     from: SLATE,
-    to: NAVY,
-    glow: SLATE_GREY,
-    glow_peak: 0.55,
+    to: CHARCOAL,
+    glow: GREY,
+    glow_peak: 0.50,
     core: None,
     border: None,
 };
