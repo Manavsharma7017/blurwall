@@ -1,2 +1,4 @@
 #define RT_MANIFEST 24
 1 RT_MANIFEST "blurwall.exe.manifest"
+1 ICON "assets/blurwall.ico"
+2 ICON "assets/blurwall-disabled.ico"

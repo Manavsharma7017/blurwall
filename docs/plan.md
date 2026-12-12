@@ -46,3 +46,11 @@ Rules for all workers
 3. Hand the user the manual checklist: blur in/out, icons above blur, wallpaper change,
    Explorer restart, multi-monitor (not testable on this single-monitor machine), each mode,
    each intensity.
+
+## Round 2 (2026-12-12)
+| Task | Owner | File(s) |
+|---|---|---|
+| All wallpaper positions + dim pipeline (`BuildParams`) | Sonnet | `src/wallpaper.rs` |
+| Icon generator + .ico assets + resource script | Haiku | `examples/gen_icon.rs`, `assets/`, `blurwall.rc` |
+| Start with Windows, Dim menu, tray icon loading | Sonnet | `src/autostart.rs`, `src/main.rs`, `src/config.rs` |
+| Integration, docs, verification | Opus | — |

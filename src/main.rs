@@ -7,18 +7,21 @@
 //! Controller responsibilities:
 //! - startup: mutex "Local\\blurwall-single-instance" (exit quietly if it already exists),
 //!   Config::load, register TaskbarCreated (RegisterWindowMessageW), create controller window,
-//!   add tray icon (NIF_MESSAGE|NIF_ICON|NIF_TIP, uCallbackMessage = WM_APP_TRAY, stock
-//!   IDI_APPLICATION icon, tip "blurwall"), attach (desktop::find_target + overlay::create),
+//!   add tray icon (NIF_MESSAGE|NIF_ICON|NIF_TIP, uCallbackMessage = WM_APP_TRAY, custom
+//!   icon from resources (id 1 enabled / 2 disabled, LoadIconMetric), tip "blurwall"), attach (desktop::find_target + overlay::create),
 //!   overlay::set_animation, install detect hooks, request a frame (wallpaper::spawn_build), evaluate once.
 //! - WM_APP_TRAY with WM_RBUTTONUP/WM_CONTEXTMENU: popup menu
-//!     [✓] Enabled
+//!     ✓ Enabled
+//!     ✓ Start with Windows
+//!     ──
 //!     Blur mode ▸ (radio: BlurMode::ALL labels)
 //!     Blur intensity ▸ (radio: Intensity::ALL labels)
 //!     Animation ▸ (radio: Animation::ALL labels: Smooth / Fade only / Off)
-//!     ─────
+//!     Dim ▸ (radio: Off / 10% / 20% / 30% / 40%)
+//!     ──
 //!     Exit
 //!   (SetForegroundWindow before TrackPopupMenu, PostMessage WM_NULL after.) Changes → save config,
-//!   intensity or animation change → new frame request (level count depends on the animation),
+//!   intensity, dim or animation change → new frame request (level count depends on the animation),
 //!   then re-evaluate (animation also calls overlay::set_animation).
 //! - TIMER_DEBOUNCE: KillTimer, then apply(detect::evaluate(mode, own)).
 //!   Effective visibility = enabled && result (None → keep last). overlay::set_visible.
@@ -46,6 +49,7 @@ macro_rules! log {
     };
 }
 
+mod autostart;
 mod config;
 mod desktop;
 mod detect;
@@ -60,18 +64,21 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{LoadIconMetric, LIM_SMALL};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use config::{Animation, BlurMode, Config, Intensity};
+use config::{Animation, BlurMode, Config, Intensity, DIM_STEPS};
 
 const ID_ENABLED: usize = 100;
+const ID_AUTOSTART: usize = 150;
 const ID_MODE_BASE: usize = 200;
 const ID_INTENSITY_BASE: usize = 300;
 const ID_ANIMATION_BASE: usize = 400;
+const ID_DIM_BASE: usize = 500;
 const ID_EXIT: usize = 900;
 
 /// Tray icon callback message.
@@ -90,6 +97,10 @@ pub const FADE_TICK_MS: u32 = 16;
 /// Number of blur levels built in Smooth mode (other modes build one).
 const SMOOTH_LEVELS: usize = 5;
 
+/// Resource ids of the tray icons (see blurwall.rc).
+const ICON_ID: u16 = 1;
+const ICON_DISABLED_ID: u16 = 2;
+
 /// Tray icon id (NOTIFYICONDATAW::uID).
 pub const TRAY_ID: u32 = 1;
 
@@ -106,6 +117,7 @@ struct App {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static ICONS: Cell<(HICON, HICON)> = const { Cell::new((HICON(std::ptr::null_mut()), HICON(std::ptr::null_mut()))) };
     static CLEANED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -127,15 +139,53 @@ fn tray_data(hwnd: HWND, enabled: bool) -> NOTIFYICONDATAW {
         uCallbackMessage: WM_APP_TRAY,
         ..Default::default()
     };
-    // SAFETY: stock icon load; no instance needed.
-    if let Ok(icon) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
-        nid.hIcon = icon;
-    }
+    let (on, off) = ICONS.with(|c| c.get());
+    nid.hIcon = if enabled { on } else { off };
     let tip = if enabled { "blurwall" } else { "blurwall (disabled)" };
     for (i, c) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
     nid
+}
+
+/// Load one icon resource at the small-icon size for the current DPI (falls back to the stock icon).
+fn load_icon(hinstance: HINSTANCE, id: u16) -> HICON {
+    // SAFETY: MAKEINTRESOURCE-style id; the returned handle is owned by us (destroyed in
+    // `free_icons`).
+    let r = unsafe { LoadIconMetric(Some(hinstance), PCWSTR(id as usize as *const u16), LIM_SMALL) };
+    match r {
+        Ok(i) => i,
+        Err(e) => {
+            log!("LoadIconMetric({id}) failed: {e}");
+            // SAFETY: stock icon load; shared handle (DestroyIcon on it is a harmless no-op failure).
+            unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+        }
+    }
+}
+
+fn free_icons() {
+    let (a, b) = ICONS.with(|c| c.replace((HICON::default(), HICON::default())));
+    for h in [a, b] {
+        if !h.is_invalid() {
+            // SAFETY: handle was loaded by us and is no longer referenced (callers re-set the tray icon after).
+            let _ = unsafe { DestroyIcon(h) };
+        }
+    }
+}
+
+/// (Re)load both icons; the old ones are destroyed after the new ones are cached.
+fn load_icons() {
+    // SAFETY: null module name = current exe.
+    let Ok(h) = (unsafe { GetModuleHandleW(None) }) else { return };
+    let hinstance = HINSTANCE(h.0);
+    let new = (load_icon(hinstance, ICON_ID), load_icon(hinstance, ICON_DISABLED_ID));
+    let old = ICONS.with(|c| c.replace(new));
+    for h in [old.0, old.1] {
+        if !h.is_invalid() {
+            // SAFETY: old handles were loaded by us; the tray is updated with the new ones next.
+            let _ = unsafe { DestroyIcon(h) };
+        }
+    }
 }
 
 fn tray_op(op: NOTIFY_ICON_MESSAGE) {
@@ -169,14 +219,14 @@ fn attach() {
 }
 
 fn request_frame() {
-    let Some((hwnd, generation, intensity, animation)) = with_app(|a| {
+    let Some((hwnd, generation, intensity, animation, dim)) = with_app(|a| {
         a.generation += 1;
-        (a.controller, a.generation, a.config.intensity, a.config.animation)
+        (a.controller, a.generation, a.config.intensity, a.config.animation, a.config.dim)
     }) else {
         return;
     };
     let levels = if animation == Animation::Smooth { SMOOTH_LEVELS } else { 1 };
-    wallpaper::spawn_build(hwnd, generation, intensity, levels);
+    wallpaper::spawn_build(hwnd, generation, wallpaper::BuildParams { intensity, levels, dim });
 }
 
 fn reevaluate() {
@@ -207,6 +257,7 @@ fn cleanup() {
     drop(hooks);
     overlay::destroy();
     tray_op(NIM_DELETE);
+    free_icons();
     if let Some(h) = controller() {
         // SAFETY: destroying our own window from its own thread.
         let _ = unsafe { DestroyWindow(h) };
@@ -257,6 +308,9 @@ fn show_menu() {
         let Ok(menu) = CreatePopupMenu() else { return };
         let flags = if cfg.enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(menu, flags, ID_ENABLED, w!("Enabled"));
+        let auto_flags = if autostart::is_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, auto_flags, ID_AUTOSTART, w!("Start with Windows"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append_radio_submenu(menu, "Blur mode", ID_MODE_BASE, &BlurMode::ALL, |m| m.label(), cfg.mode);
         append_radio_submenu(
             menu,
@@ -273,6 +327,20 @@ fn show_menu() {
             &Animation::ALL,
             |a| a.label(),
             cfg.animation,
+        );
+        append_radio_submenu(
+            menu,
+            "Dim",
+            ID_DIM_BASE,
+            &DIM_STEPS,
+            |d| match d {
+                0 => "Off",
+                10 => "10%",
+                20 => "20%",
+                30 => "30%",
+                _ => "40%",
+            },
+            cfg.dim,
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
@@ -307,7 +375,20 @@ fn handle_command(id: usize) {
     match id {
         0 => {}
         ID_ENABLED => toggle_enabled(),
+        ID_AUTOSTART => {
+            let want = !autostart::is_enabled();
+            if let Err(e) = autostart::set_enabled(want) {
+                log!("autostart: {e}");
+            }
+        }
         ID_EXIT => cleanup(),
+        _ if (ID_DIM_BASE..ID_DIM_BASE + DIM_STEPS.len()).contains(&id) => {
+            let d = DIM_STEPS[id - ID_DIM_BASE];
+            with_app(|a| a.config.dim = d);
+            save_config();
+            request_frame();
+            reevaluate();
+        }
         _ if (ID_MODE_BASE..ID_MODE_BASE + BlurMode::ALL.len()).contains(&id) => {
             let m = BlurMode::ALL[id - ID_MODE_BASE];
             with_app(|a| a.config.mode = m);
@@ -369,6 +450,7 @@ fn on_frame_ready(wparam: WPARAM, lparam: LPARAM) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let tb = TASKBAR_CREATED.with(|c| c.get());
     if tb != 0 && msg == tb {
+        load_icons();
         tray_op(NIM_ADD);
         attach();
         request_frame();
@@ -410,6 +492,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if msg == WM_DPICHANGED {
+                load_icons();
+                tray_op(NIM_MODIFY);
+            }
             attach();
             request_frame();
             LRESULT(0)
@@ -510,6 +596,7 @@ fn main() {
     // SAFETY: allow TaskbarCreated through UIPI when elevated; failure is harmless.
     let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, tb, MSGFLT_ALLOW, None) };
 
+    load_icons();
     tray_op(NIM_ADD);
     attach();
     match detect::install(hwnd) {

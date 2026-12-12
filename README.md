@@ -1,5 +1,7 @@
 # blurwall
 
+<img src="assets/blurwall-256.png" width="96" alt="blurwall icon">
+
 blurwall is a small Windows 10/11 tray utility that blurs the wallpaper behind your desktop icons while app windows are open. When the desktop is clear again, the sharp wallpaper fades back in. Transitions take about 250 ms (see Animation), and the blur sits between the wallpaper and the icons, so the icons stay sharp.
 
 ## Download (no Rust needed)
@@ -49,8 +51,10 @@ Double-click `blurwall.exe` or run it from a terminal. A tray icon appears. Righ
   - When an app is focused
   - When any app window is open (default)
   - Only when a window is maximized
+- **Start with Windows**: adds/removes blurwall from your startup apps (registry Run key for the current exe; re-tick it if you move the exe).
 - **Blur intensity ▸**: Super light, Light, Medium (default), Strong, Extra strong.
 - **Animation ▸**: Smooth (default; the wallpaper visibly gets blurrier, like phone launchers), Fade only, Off (instant). Smooth keeps 5 pre-blurred levels in memory (~40 MB at 1080p).
+- **Dim ▸**: Off (default), 10%, 20%, 30%, 40%. Darkens the blur so icon labels stand out; in Smooth mode it deepens along with the blur.
 - **Exit**
 
 Double-clicking the tray icon toggles Enabled.
@@ -89,6 +93,6 @@ reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v blurwall /f
 
 ## Known limitations
 
-- Wallpaper positions other than Fill (Fit, Stretch, Tile, Center, Span) are treated as Fill.
-- The tray icon is the stock application icon.
+- All wallpaper positions (Fill, Fit, Stretch, Tile, Center, Span) are supported. Slideshow/Spotlight use the cached TranscodedWallpaper.
+- The exe is not code-signed (SmartScreen may warn once).
 - Spotlight and slideshow wallpapers are read from the TranscodedWallpaper cache, so the blurred image follows whatever Windows has cached.

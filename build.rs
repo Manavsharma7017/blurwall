@@ -5,4 +5,5 @@ fn main() {
         .unwrap();
     println!("cargo:rerun-if-changed=blurwall.rc");
     println!("cargo:rerun-if-changed=blurwall.exe.manifest");
+    println!("cargo:rerun-if-changed=assets");
 }

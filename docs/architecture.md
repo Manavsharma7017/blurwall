@@ -27,7 +27,7 @@ selected *blur mode*), and fades it back out when the desktop is clear.
 └────────────────────────────────────────────────────────────────────────────┘
         ▲ PostMessageW(controller, WM_APP_FRAME_READY, generation, Box<Frame>)
 ┌───────┴──────── blur worker thread (one per rebuild request) ─────────────┐
-│  CoInitializeEx(MTA) → IDesktopWallpaper → per monitor: load, Fill-crop,   │
+│  CoInitializeEx(MTA) → IDesktopWallpaper → per monitor: load, position→canvas,   │
 │  per-level downscale, Gaussian blur, upscale → one virtual-screen buffer/level │
 └────────────────────────────────────────────────────────────────────────────┘
 ```

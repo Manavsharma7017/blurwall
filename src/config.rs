@@ -6,6 +6,7 @@
 //! mode=any_window        ; always | focused | any_window | maximized_only
 //! intensity=medium       ; super_light | light | medium | strong | extra_strong
 //! animation=smooth       ; smooth | fade | off
+//! dim=0                  ; percent black over the blur: 0 | 10 | 20 | 30 | 40 (other numbers snap to nearest)
 //! ```
 //! Location: next to the exe; if that directory is not writable, `%APPDATA%\blurwall\blurwall.ini`.
 //! `load()` reads whichever exists (exe dir first). `save()` writes to the exe dir, falling back
@@ -35,6 +36,18 @@ pub enum Intensity {
     Medium,
     Strong,
     ExtraStrong,
+}
+
+/// Selectable dim percentages (black overlay strength on top of the blur).
+pub const DIM_STEPS: [u8; 5] = [0, 10, 20, 30, 40];
+
+/// Snap an arbitrary percentage to the nearest value in `DIM_STEPS`.
+pub fn snap_dim(v: i64) -> u8 {
+    DIM_STEPS
+        .iter()
+        .copied()
+        .min_by_key(|s| (i64::from(*s) - v).abs())
+        .unwrap_or(0)
 }
 
 /// How the blur appears/disappears.
@@ -175,16 +188,19 @@ pub struct Config {
     pub mode: BlurMode,
     pub intensity: Intensity,
     pub animation: Animation,
+    /// Dim percentage, one of `DIM_STEPS`.
+    pub dim: u8,
 }
 
 impl Default for Config {
-    /// enabled = true, mode = AnyWindow, intensity = Medium, animation = Smooth.
+    /// enabled = true, mode = AnyWindow, intensity = Medium, animation = Smooth, dim = 0.
     fn default() -> Self {
         Config {
             enabled: true,
             mode: BlurMode::AnyWindow,
             intensity: Intensity::Medium,
             animation: Animation::Smooth,
+            dim: 0,
         }
     }
 }
@@ -266,6 +282,11 @@ impl Config {
                         cfg.animation = a;
                     }
                 }
+                "dim" => {
+                    if let Ok(n) = value.parse::<i64>() {
+                        cfg.dim = snap_dim(n);
+                    }
+                }
                 _ => {}
             }
         }
@@ -275,11 +296,12 @@ impl Config {
     /// Serialize to ini text (pure; used by `save` and tests).
     pub fn to_ini(&self) -> String {
         format!(
-            "enabled={}\nmode={}\nintensity={}\nanimation={}\n",
+            "enabled={}\nmode={}\nintensity={}\nanimation={}\ndim={}\n",
             self.enabled,
             self.mode.as_str(),
             self.intensity.as_str(),
-            self.animation.as_str()
+            self.animation.as_str(),
+            self.dim
         )
     }
 }
@@ -344,8 +366,10 @@ mod tests {
             for mode in BlurMode::ALL {
                 for intensity in Intensity::ALL {
                     for animation in Animation::ALL {
-                        let c = Config { enabled, mode, intensity, animation };
-                        assert_eq!(Config::from_ini(&c.to_ini()), c);
+                        for dim in DIM_STEPS {
+                            let c = Config { enabled, mode, intensity, animation, dim };
+                            assert_eq!(Config::from_ini(&c.to_ini()), c);
+                        }
                     }
                 }
             }
@@ -404,5 +428,15 @@ mod tests {
         // Value containing '=' is split at the first '=' and is not a valid token.
         let c = Config::from_ini("mode=a=always");
         assert_eq!(c.mode, BlurMode::AnyWindow);
+    }
+
+    #[test]
+    fn dim_snaps_and_falls_back() {
+        assert_eq!(Config::from_ini("dim=17").dim, 20);
+        assert_eq!(Config::from_ini("dim=100").dim, 40);
+        assert_eq!(Config::from_ini("dim=-5").dim, 0);
+        assert_eq!(Config::from_ini("dim=30").dim, 30);
+        assert_eq!(Config::from_ini("dim=garbage").dim, 0);
+        assert_eq!(Config::from_ini("").dim, 0);
     }
 }
