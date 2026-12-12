@@ -6,15 +6,16 @@
 //!   position = GetPosition(): Center/Tile/Stretch/Fit/Fill/Span; each monitor gets a full-res
 //!   "monitor canvas" matching what Windows draws (Span: one canvas for the union of all monitors,
 //!   cut per monitor). Then per blur level k of n:
-//!   target full-res sigma s_k = intensity.sigma() * 8 * k / n; downscale by
+//!   target full-res sigma s_k = blur_sigma(blur) * 8 * k / n; downscale by
 //!   d = clamp(round(s_k / 2), 1, 8) (Triangle), Gaussian blur with sigma s_k / d, upscale to
 //!   monitor size (CatmullRom); write into level k's buffer at (rect.left - vx, rect.top - vy).
-//!   n = 1 gives the single strongest image (Medium: d = 8, sigma 4).
+//!   n = 1 gives the single strongest image. blur == 0 skips blurring entirely (every level is
+//!   the unblurred canvas).
 //! After blurring, level k of n is darkened by dim*k/n percent.
 //! Area not covered by any monitor = GetBackgroundColor().
 //! If IDesktopWallpaper fails entirely, use TranscodedWallpaper for the whole virtual screen.
 
-use crate::config::Intensity;
+use crate::config::blur_sigma;
 use image::imageops::{self, FilterType};
 use image::{Rgba, RgbaImage};
 use std::collections::HashMap;
@@ -43,7 +44,7 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// One buffer per blur level, ordered lightest -> strongest (the last level is the full
-    /// intensity). Each is top-down BGRA, 4 bytes per pixel, alpha = 255, len = width*height*4
+    /// blur strength). Each is top-down BGRA, 4 bytes per pixel, alpha = 255, len = width*height*4
     /// (ready to copy into a 32-bit top-down DIB section). Never empty.
     pub levels: Vec<Vec<u8>>,
 }
@@ -51,10 +52,11 @@ pub struct Frame {
 /// Everything a frame build needs.
 #[derive(Clone, Copy, Debug)]
 pub struct BuildParams {
-    pub intensity: Intensity,
+    /// Blur strength percent (0..=100); 0 = no blur.
+    pub blur: u8,
     /// Number of blur levels (>= 1), lightest -> strongest.
     pub levels: usize,
-    /// Darkening of the strongest level in percent (0..=40). Level k of n is darkened by dim*k/n %.
+    /// Darkening of the strongest level in percent (0..=100). Level k of n is darkened by dim*k/n %.
     pub dim: u8,
 }
 
@@ -159,9 +161,13 @@ impl ImageCache {
 }
 
 /// Downscale factor and small-image sigma for level `k` (1..=n) of `n`.
-/// Target full-resolution sigma s = intensity_sigma * 8 * k / n; d = clamp(round(s / 2), 1, 8).
-pub fn level_params(intensity_sigma: f32, k: usize, n: usize) -> (u32, f32) {
-    let s = intensity_sigma * 8.0 * k as f32 / n.max(1) as f32;
+/// Target full-resolution sigma s = sigma * 8 * k / n; d = clamp(round(s / 2), 1, 8).
+/// sigma <= 0 gives (1, 0.0).
+pub fn level_params(sigma: f32, k: usize, n: usize) -> (u32, f32) {
+    if sigma <= 0.0 {
+        return (1, 0.0);
+    }
+    let s = sigma * 8.0 * k as f32 / n.max(1) as f32;
     let d = ((s / 2.0).round() as i64).clamp(1, 8) as u32;
     (d, s / d as f32)
 }
@@ -288,11 +294,14 @@ fn blur_level(canvas: &RgbaImage, w: u32, h: u32, d: u32, small_sigma: f32) -> R
 }
 
 /// Render every level (lightest -> strongest) for one monitor canvas of size (w, h).
-fn render_levels(canvas: &RgbaImage, w: u32, h: u32, intensity: Intensity, levels: usize) -> Vec<RgbaImage> {
+fn render_levels(canvas: &RgbaImage, w: u32, h: u32, blur: u8, levels: usize) -> Vec<RgbaImage> {
+    if blur == 0 {
+        return (0..levels).map(|_| canvas.clone()).collect();
+    }
     (1..=levels)
         .map(|k| {
             let t = Instant::now();
-            let (d, sigma) = level_params(intensity.sigma(), k, levels);
+            let (d, sigma) = level_params(blur_sigma(blur), k, levels);
             let img = blur_level(canvas, w, h, d, sigma);
             log!("wallpaper: level {k}/{levels} {w}x{h} (d={d}, sigma={sigma:.2}) in {:?}", t.elapsed());
             img
@@ -347,7 +356,7 @@ fn blit_bgra(frame: &mut [u8], fw: u32, fh: u32, img: &RgbaImage, dx: i64, dy: i
 /// `params.levels` >= 1 (clamped); 1 yields just the strongest image.
 pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
     let levels = params.levels.max(1);
-    let intensity = params.intensity;
+    let blur = params.blur.min(100);
     let total = Instant::now();
     let _com = ComGuard::new();
 
@@ -366,7 +375,7 @@ pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
     let (fw, fh) = (vw as u32, vh as u32);
     log!(
         "wallpaper: virtual screen origin ({vx},{vy}) size {fw}x{fh}, sigma {}, {levels} level(s), dim {}%",
-        intensity.sigma(),
+        blur_sigma(blur),
         params.dim
     );
 
@@ -378,7 +387,7 @@ pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
         unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) };
 
     let mut frame = match created {
-        Ok(dw) => compose_monitors(&dw, &mut cache, fallback_path.as_deref(), (vx, vy, fw, fh), intensity, levels),
+        Ok(dw) => compose_monitors(&dw, &mut cache, fallback_path.as_deref(), (vx, vy, fw, fh), blur, levels),
         Err(e) => {
             log!("wallpaper: IDesktopWallpaper unavailable: {e}");
             None
@@ -392,7 +401,7 @@ pub fn build_frame(params: BuildParams) -> Result<Frame, String> {
             .and_then(|p| cache.get(p))
             .ok_or_else(|| "no usable wallpaper image (IDesktopWallpaper and TranscodedWallpaper both failed)".to_string())?;
         let canvas = fill_canvas(&src, fw, fh);
-        let bufs = render_levels(&canvas, fw, fh, intensity, levels)
+        let bufs = render_levels(&canvas, fw, fh, blur, levels)
             .iter()
             .map(|img| {
                 let mut buf = vec![0u8; fw as usize * fh as usize * 4];
@@ -429,7 +438,7 @@ fn compose_monitors(
     cache: &mut ImageCache,
     fallback_path: Option<&str>,
     (vx, vy, fw, fh): (i32, i32, u32, u32),
-    intensity: Intensity,
+    blur: u8,
     levels: usize,
 ) -> Option<Vec<Vec<u8>>> {
     // SAFETY: `dw` is a valid COM interface; these calls take no pointers from us.
@@ -544,7 +553,7 @@ fn compose_monitors(
             (monitor_canvas(&src, mw, mh, layout, bg_rgba), used)
         };
 
-        let imgs = render_levels(&canvas, mw, mh, intensity, levels);
+        let imgs = render_levels(&canvas, mw, mh, blur, levels);
         for (buf, img) in bufs.iter_mut().zip(&imgs) {
             blit_bgra(buf, fw, fh, img, (m.rect.0 - vx) as i64, (m.rect.1 - vy) as i64);
         }
@@ -681,6 +690,14 @@ mod tests {
         // Level 1 of 5 with 20%: 1 - 0.04 = 0.96 -> 245.76 -> 246.
         assert_eq!(dim_factor(20, 1, 5), 246);
         assert_eq!(dim_factor(40, 1, 1), 154);
+        // 100% dim: black at the strongest level, half at the middle.
+        assert_eq!(dim_factor(100, 5, 5), 0);
+        assert_eq!(dim_factor(100, 1, 1), 0);
+        assert_eq!(dim_factor(100, 1, 2), 128);
+        assert_eq!(dim_factor(100, 1, 5), 205);
+        let mut black = vec![200u8, 100, 50, 255];
+        apply_dim(&mut black, dim_factor(100, 3, 3));
+        assert_eq!(black, vec![0, 0, 0, 255]);
         let mut buf = vec![200u8, 100, 50, 255, 255, 0, 10, 255];
         apply_dim(&mut buf, dim_factor(40, 1, 1));
         assert_eq!(buf, vec![120, 60, 30, 255, 153, 0, 6, 255]);
@@ -691,19 +708,22 @@ mod tests {
 
     #[test]
     fn level_schedule() {
-        // Single level, Medium: same as the old 1/8-scale pipeline.
-        assert_eq!(level_params(Intensity::Medium.sigma(), 1, 1), (8, 4.0));
+        // Single level, sigma 4: 1/8-scale pipeline.
+        assert_eq!(level_params(4.0, 1, 1), (8, 4.0));
+        // Zero sigma: no division by zero, d = 1.
+        assert_eq!(level_params(0.0, 1, 1), (1, 0.0));
+        assert_eq!(level_params(0.0, 3, 5), (1, 0.0));
         // Medium, 5 levels: s = 6.4, 12.8, 19.2, 25.6, 32.
         let ps: Vec<_> = (1..=5).map(|k| level_params(4.0, k, 5)).collect();
         assert_eq!(ps[0].0, 3);
         assert!((ps[0].1 - 6.4 / 3.0).abs() < 1e-4);
         assert_eq!(ps[4], (8, 4.0));
         // Downscale factor is monotonic and always within 1..=8.
-        for i in Intensity::ALL {
+        for sigma in [1.0f32, 2.0, 4.0, 7.0, 11.0, 14.0] {
             for n in [1usize, 5] {
                 let mut last = 0;
                 for k in 1..=n {
-                    let (d, s) = level_params(i.sigma(), k, n);
+                    let (d, s) = level_params(sigma, k, n);
                     assert!((1..=8).contains(&d) && d >= last && s > 0.0);
                     last = d;
                 }
@@ -721,7 +741,7 @@ mod tests {
             let v = if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 };
             *p = image::Rgba([v, v, v, 255]);
         }
-        let imgs = render_levels(&src, 128, 96, Intensity::Light, 3);
+        let imgs = render_levels(&src, 128, 96, 14, 3);
         assert_eq!(imgs.len(), 3);
         let var = |im: &RgbaImage| {
             let n = (im.width() * im.height()) as f64;
@@ -730,7 +750,22 @@ mod tests {
         };
         assert!(imgs.iter().all(|i| i.dimensions() == (128, 96)));
         assert!(var(&imgs[0]) > var(&imgs[1]) && var(&imgs[1]) > var(&imgs[2]));
-        assert_eq!(render_levels(&src, 128, 96, Intensity::Medium, 1).len(), 1);
+        assert_eq!(render_levels(&src, 128, 96, 30, 1).len(), 1);
+    }
+
+    #[test]
+    fn zero_blur_returns_canvas_unchanged() {
+        let mut src = RgbaImage::new(16, 8);
+        for (x, y, p) in src.enumerate_pixels_mut() {
+            *p = Rgba([(x * 16) as u8, (y * 30) as u8, (x + y) as u8, 255]);
+        }
+        let imgs = render_levels(&src, 16, 8, 0, 3);
+        assert_eq!(imgs.len(), 3);
+        assert!(imgs.iter().all(|i| *i == src));
+        // dim 0 leaves the BGRA buffer untouched at every level.
+        let mut buf = vec![10u8, 20, 30, 255];
+        apply_dim(&mut buf, dim_factor(0, 3, 3));
+        assert_eq!(buf, vec![10, 20, 30, 255]);
     }
 
     #[test]
@@ -738,7 +773,7 @@ mod tests {
     fn smoke_build_frame() {
         let t = Instant::now();
         let n = 5;
-        let frame = build_frame(BuildParams { intensity: Intensity::Medium, levels: n, dim: 20 }).expect("build_frame");
+        let frame = build_frame(BuildParams { blur: 30, levels: n, dim: 20 }).expect("build_frame");
         println!("frame {}x{} origin ({},{}) levels {} in {:?}", frame.width, frame.height, frame.origin_x, frame.origin_y, frame.levels.len(), t.elapsed());
         assert_eq!(frame.levels.len(), n);
         std::fs::create_dir_all("target").unwrap();

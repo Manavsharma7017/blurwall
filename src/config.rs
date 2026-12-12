@@ -4,9 +4,13 @@
 //! ```ini
 //! enabled=true
 //! mode=any_window        ; always | focused | any_window | maximized_only
-//! intensity=medium       ; super_light | light | medium | strong | extra_strong
 //! animation=smooth       ; smooth | fade | off
-//! dim=0                  ; percent black over the blur: 0 | 10 | 20 | 30 | 40 (other numbers snap to nearest)
+//! blur=30                ; blur strength percent, 0..=100 (0 = no blur)
+//! dim=0                  ; percent black over the blur, 0..=100
+//! ```
+//! A legacy `intensity=` token (super_light | light | medium | strong | extra_strong) is mapped
+//! to a `blur` percentage when no `blur=` key is present.
+//! ```text
 //! ```
 //! Location: next to the exe; if that directory is not writable, `%APPDATA%\blurwall\blurwall.ini`.
 //! `load()` reads whichever exists (exe dir first). `save()` writes to the exe dir, falling back
@@ -28,26 +32,29 @@ pub enum BlurMode {
     MaximizedOnly,
 }
 
-/// Blur strength preset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Intensity {
-    SuperLight,
-    Light,
-    Medium,
-    Strong,
-    ExtraStrong,
+/// Default blur strength in percent.
+pub const BLUR_DEFAULT: u8 = 30;
+
+/// Gaussian sigma at 1/8 scale for a blur percentage: 14.0 * blur/100 (0 -> 0.0 = no blur).
+pub fn blur_sigma(blur: u8) -> f32 {
+    14.0 * f32::from(blur.min(100)) / 100.0
 }
 
-/// Selectable dim percentages (black overlay strength on top of the blur).
-pub const DIM_STEPS: [u8; 5] = [0, 10, 20, 30, 40];
+/// Map a legacy `intensity=` token to a blur percentage.
+fn legacy_intensity_blur(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "super_light" => Some(7),
+        "light" => Some(14),
+        "medium" => Some(29),
+        "strong" => Some(50),
+        "extra_strong" => Some(79),
+        _ => None,
+    }
+}
 
-/// Snap an arbitrary percentage to the nearest value in `DIM_STEPS`.
-pub fn snap_dim(v: i64) -> u8 {
-    DIM_STEPS
-        .iter()
-        .copied()
-        .min_by_key(|s| (i64::from(*s) - v).abs())
-        .unwrap_or(0)
+/// Parse a percentage: integers clamp to 0..=100 (negatives -> 0); garbage -> None.
+fn parse_percent(s: &str) -> Option<u8> {
+    s.trim().parse::<i64>().ok().map(|n| n.clamp(0, 100) as u8)
 }
 
 /// How the blur appears/disappears.
@@ -129,77 +136,26 @@ impl BlurMode {
     }
 }
 
-impl Intensity {
-    pub const ALL: [Intensity; 5] = [
-        Intensity::SuperLight,
-        Intensity::Light,
-        Intensity::Medium,
-        Intensity::Strong,
-        Intensity::ExtraStrong,
-    ];
-
-    /// Menu label, e.g. "Extra strong".
-    pub fn label(self) -> &'static str {
-        match self {
-            Intensity::SuperLight => "Super light",
-            Intensity::Light => "Light",
-            Intensity::Medium => "Medium",
-            Intensity::Strong => "Strong",
-            Intensity::ExtraStrong => "Extra strong",
-        }
-    }
-    /// ini token, e.g. "extra_strong".
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Intensity::SuperLight => "super_light",
-            Intensity::Light => "light",
-            Intensity::Medium => "medium",
-            Intensity::Strong => "strong",
-            Intensity::ExtraStrong => "extra_strong",
-        }
-    }
-    /// Parse an ini token (case-insensitive, trimmed).
-    pub fn parse(s: &str) -> Option<Intensity> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "super_light" => Some(Intensity::SuperLight),
-            "light" => Some(Intensity::Light),
-            "medium" => Some(Intensity::Medium),
-            "strong" => Some(Intensity::Strong),
-            "extra_strong" => Some(Intensity::ExtraStrong),
-            _ => None,
-        }
-    }
-    /// Gaussian sigma applied to the 8x-downscaled image: 1.0 / 2.0 / 4.0 / 7.0 / 11.0.
-    pub fn sigma(self) -> f32 {
-        match self {
-            Intensity::SuperLight => 1.0,
-            Intensity::Light => 2.0,
-            Intensity::Medium => 4.0,
-            Intensity::Strong => 7.0,
-            Intensity::ExtraStrong => 11.0,
-        }
-    }
-}
-
 /// All persisted settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
     pub mode: BlurMode,
-    pub intensity: Intensity,
     pub animation: Animation,
-    /// Dim percentage, one of `DIM_STEPS`.
+    /// Blur strength percent, 0..=100.
+    pub blur: u8,
+    /// Dim (black overlay) percent, 0..=100.
     pub dim: u8,
 }
 
 impl Default for Config {
-    /// enabled = true, mode = AnyWindow, intensity = Medium, animation = Smooth, dim = 0.
+    /// enabled = true, mode = AnyWindow, animation = Smooth, blur = 30, dim = 0.
     fn default() -> Self {
         Config {
             enabled: true,
             mode: BlurMode::AnyWindow,
-            intensity: Intensity::Medium,
             animation: Animation::Smooth,
+            blur: BLUR_DEFAULT,
             dim: 0,
         }
     }
@@ -244,6 +200,8 @@ impl Config {
     /// Parse ini text (pure; used by `load` and tests).
     pub fn from_ini(text: &str) -> Config {
         let mut cfg = Config::default();
+        let mut have_blur = false;
+        let mut legacy_blur = None;
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -273,8 +231,14 @@ impl Config {
                     }
                 }
                 "intensity" => {
-                    if let Some(i) = Intensity::parse(value) {
-                        cfg.intensity = i;
+                    if let Some(b) = legacy_intensity_blur(value) {
+                        legacy_blur = Some(b);
+                    }
+                }
+                "blur" => {
+                    if let Some(b) = parse_percent(value) {
+                        cfg.blur = b;
+                        have_blur = true;
                     }
                 }
                 "animation" => {
@@ -283,11 +247,16 @@ impl Config {
                     }
                 }
                 "dim" => {
-                    if let Ok(n) = value.parse::<i64>() {
-                        cfg.dim = snap_dim(n);
+                    if let Some(d) = parse_percent(value) {
+                        cfg.dim = d;
                     }
                 }
                 _ => {}
+            }
+        }
+        if !have_blur {
+            if let Some(b) = legacy_blur {
+                cfg.blur = b;
             }
         }
         cfg
@@ -296,11 +265,11 @@ impl Config {
     /// Serialize to ini text (pure; used by `save` and tests).
     pub fn to_ini(&self) -> String {
         format!(
-            "enabled={}\nmode={}\nintensity={}\nanimation={}\ndim={}\n",
+            "enabled={}\nmode={}\nanimation={}\nblur={}\ndim={}\n",
             self.enabled,
             self.mode.as_str(),
-            self.intensity.as_str(),
             self.animation.as_str(),
+            self.blur,
             self.dim
         )
     }
@@ -330,25 +299,22 @@ mod tests {
         let c = Config::default();
         assert!(c.enabled);
         assert_eq!(c.mode, BlurMode::AnyWindow);
-        assert_eq!(c.intensity, Intensity::Medium);
         assert_eq!(c.animation, Animation::Smooth);
+        assert_eq!(c.blur, 30);
+        assert_eq!(c.blur, BLUR_DEFAULT);
+        assert_eq!(c.dim, 0);
         assert_eq!(Config::from_ini(""), c);
     }
 
     #[test]
     fn labels_tokens_and_sigma() {
         assert_eq!(BlurMode::AnyWindow.label(), "When any app window is open");
-        assert_eq!(Intensity::ExtraStrong.label(), "Extra strong");
-        assert_eq!(Intensity::SuperLight.sigma(), 1.0);
-        assert_eq!(Intensity::Light.sigma(), 2.0);
-        assert_eq!(Intensity::Medium.sigma(), 4.0);
-        assert_eq!(Intensity::Strong.sigma(), 7.0);
-        assert_eq!(Intensity::ExtraStrong.sigma(), 11.0);
+        assert_eq!(blur_sigma(0), 0.0);
+        assert!((blur_sigma(100) - 14.0).abs() < 1e-6);
+        assert!((blur_sigma(50) - 7.0).abs() < 1e-6);
+        assert!((blur_sigma(30) - 4.2).abs() < 1e-5);
         for m in BlurMode::ALL {
             assert_eq!(BlurMode::parse(m.as_str()), Some(m));
-        }
-        for i in Intensity::ALL {
-            assert_eq!(Intensity::parse(i.as_str()), Some(i));
         }
         assert_eq!(Animation::Smooth.label(), "Smooth");
         assert_eq!(Animation::Fade.label(), "Fade only");
@@ -364,10 +330,10 @@ mod tests {
     fn round_trip_all_combinations() {
         for enabled in [true, false] {
             for mode in BlurMode::ALL {
-                for intensity in Intensity::ALL {
-                    for animation in Animation::ALL {
-                        for dim in DIM_STEPS {
-                            let c = Config { enabled, mode, intensity, animation, dim };
+                for animation in Animation::ALL {
+                    for blur in [0u8, 1, 30, 57, 99, 100] {
+                        for dim in [0u8, 10, 33, 100] {
+                            let c = Config { enabled, mode, animation, blur, dim };
                             assert_eq!(Config::from_ini(&c.to_ini()), c);
                         }
                     }
@@ -378,12 +344,9 @@ mod tests {
 
     #[test]
     fn garbage_falls_back_per_key() {
-        let text = "enabled=maybe\nmode=bogus\nanimation=wobble\nintensity=Strong\n\x00\x01 junk\n=====\n";
+        let text = "enabled=maybe\nmode=bogus\nanimation=wobble\nblur=lots\ndim=x\n\x00\x01 junk\n=====\n";
         let c = Config::from_ini(text);
-        assert!(c.enabled); // invalid -> default
-        assert_eq!(c.animation, Animation::Smooth); // invalid -> default
-        assert_eq!(c.mode, BlurMode::AnyWindow); // invalid -> default
-        assert_eq!(c.intensity, Intensity::Strong); // valid, parsed
+        assert_eq!(c, Config::default());
     }
 
     #[test]
@@ -391,25 +354,25 @@ mod tests {
         let c = Config::from_ini("enabled=false\n");
         assert!(!c.enabled);
         assert_eq!(c.mode, BlurMode::AnyWindow);
-        assert_eq!(c.intensity, Intensity::Medium);
+        assert_eq!(c.blur, 30);
     }
 
     #[test]
     fn comments_are_ignored() {
-        let text = "; header comment\n# another\n\n   \nmode=focused ; inline comment\n  intensity = light  ;x\nenabled=0 # not a comment, invalid\n";
+        let text = "; header comment\n# another\n\n   \nmode=focused ; inline comment\n  blur = 55  ;x\nenabled=0 # not a comment, invalid\n";
         let c = Config::from_ini(text);
         assert_eq!(c.mode, BlurMode::Focused);
-        assert_eq!(c.intensity, Intensity::Light);
+        assert_eq!(c.blur, 55);
         // "0 # not a comment" is not a valid bool, so enabled keeps its default.
         assert!(c.enabled);
     }
 
     #[test]
     fn keys_and_values_case_insensitive() {
-        let c = Config::from_ini("ENABLED=FALSE\nMode=Maximized_Only\nIntensity=EXTRA_STRONG\nANIMATION=Off\n");
+        let c = Config::from_ini("ENABLED=FALSE\nMode=Maximized_Only\nBLUR=80\nANIMATION=Off\n");
         assert!(!c.enabled);
         assert_eq!(c.mode, BlurMode::MaximizedOnly);
-        assert_eq!(c.intensity, Intensity::ExtraStrong);
+        assert_eq!(c.blur, 80);
         assert_eq!(c.animation, Animation::Off);
     }
 
@@ -431,12 +394,30 @@ mod tests {
     }
 
     #[test]
-    fn dim_snaps_and_falls_back() {
-        assert_eq!(Config::from_ini("dim=17").dim, 20);
-        assert_eq!(Config::from_ini("dim=100").dim, 40);
+    fn percent_clamps_and_falls_back() {
+        assert_eq!(Config::from_ini("blur=150").blur, 100);
+        assert_eq!(Config::from_ini("blur=-5").blur, 0);
+        assert_eq!(Config::from_ini("blur=0").blur, 0);
+        assert_eq!(Config::from_ini("blur=garbage").blur, 30);
+        assert_eq!(Config::from_ini("dim=150").dim, 100);
         assert_eq!(Config::from_ini("dim=-5").dim, 0);
-        assert_eq!(Config::from_ini("dim=30").dim, 30);
+        assert_eq!(Config::from_ini("dim=17").dim, 17);
         assert_eq!(Config::from_ini("dim=garbage").dim, 0);
         assert_eq!(Config::from_ini("").dim, 0);
+    }
+
+    #[test]
+    fn legacy_intensity_migrates() {
+        for (tok, pct) in [("super_light", 7), ("light", 14), ("medium", 29), ("strong", 50), ("EXTRA_STRONG", 79)] {
+            assert_eq!(Config::from_ini(&format!("intensity={tok}\n")).blur, pct);
+        }
+        // Old dim values stay valid percentages.
+        assert_eq!(Config::from_ini("intensity=strong\ndim=40\n").dim, 40);
+        // blur= wins regardless of order; bogus intensity ignored.
+        assert_eq!(Config::from_ini("blur=12\nintensity=strong\n").blur, 12);
+        assert_eq!(Config::from_ini("intensity=strong\nblur=12\n").blur, 12);
+        assert_eq!(Config::from_ini("intensity=bogus\n").blur, 30);
+        // Saved output no longer contains the legacy key.
+        assert!(!Config::default().to_ini().contains("intensity"));
     }
 }

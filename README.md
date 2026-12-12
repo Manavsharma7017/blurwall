@@ -43,21 +43,16 @@ The release binary is `target\release\blurwall.exe`.
 
 ## Run
 
-Double-click `blurwall.exe` or run it from a terminal. A tray icon appears. Right-click it for the menu:
+Double-click `blurwall.exe` or run it from a terminal. A tray icon appears.
 
-- **Enabled**: turns blurring on or off.
-- **Blur mode ▸**
-  - Always
-  - When an app is focused
-  - When any app window is open (default)
-  - Only when a window is maximized
-- **Start with Windows**: adds/removes blurwall from your startup apps (registry Run key for the current exe; re-tick it if you move the exe).
-- **Blur intensity ▸**: Super light, Light, Medium (default), Strong, Extra strong.
-- **Animation ▸**: Smooth (default; the wallpaper visibly gets blurrier, like phone launchers), Fade only, Off (instant). Smooth keeps 5 pre-blurred levels in memory (~40 MB at 1080p).
-- **Dim ▸**: Off (default), 10%, 20%, 30%, 40%. Darkens the blur so icon labels stand out; in Smooth mode it deepens along with the blur.
-- **Exit**
-
-Double-clicking the tray icon toggles Enabled.
+- **Left-click** the tray icon to open **Settings**:
+  - **Blur** slider, 0–100% (default 30%; 0% = no blur)
+  - **Dim** slider, 0–100% (default 0%; darkens the blur so icon labels stand out, deepening along with the blur in Smooth mode)
+  - **Blur when**: Always / When an app is focused / When any app window is open (default) / Only when a window is maximized
+  - **Animation**: Smooth (default; the wallpaper visibly gets blurrier, like phone launchers; keeps 5 pre-blurred levels, ~40 MB at 1080p) / Fade only / Off
+  - **Enabled** and **Start with Windows** switches (Start with Windows writes the registry Run key for the current exe; re-toggle it if you move the exe)
+  - Keyboard: Tab to move, arrows / PageUp / PageDown / Home / End for sliders, Space to toggle, Esc to close.
+- **Right-click** for the menu: Enabled, Settings…, Exit.
 
 Settings are saved to `blurwall.ini` next to the exe. If that folder is not writable, they are saved to `%APPDATA%\blurwall\blurwall.ini`. Only one instance runs at a time.
 

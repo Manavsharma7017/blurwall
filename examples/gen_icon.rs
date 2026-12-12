@@ -16,12 +16,45 @@ use std::path::{Path, PathBuf};
 const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 const SUPERSAMPLE: u32 = 4;
 
-/// Normal: #3B82F6 (top-left) -> #8B5CF6 (bottom-right), circle peak 0.95.
-const BLUE: [f32; 3] = [59.0, 130.0, 246.0];
-const VIOLET: [f32; 3] = [139.0, 92.0, 246.0];
-/// Disabled: #9CA3AF -> #6B7280, circle peak 0.60.
-const GREY_LIGHT: [f32; 3] = [156.0, 163.0, 175.0];
-const GREY_DARK: [f32; 3] = [107.0, 114.0, 128.0];
+// Palette (hex -> RGB).
+const NAVY: [f32; 3] = [28.0, 37.0, 65.0]; // #1C2541
+const DEEP: [f32; 3] = [11.0, 19.0, 43.0]; // #0B132B
+const SLATE: [f32; 3] = [58.0, 80.0, 107.0]; // #3A506B
+const TEAL: [f32; 3] = [91.0, 192.0, 190.0]; // #5BC0BE
+const CORE_WHITE: [f32; 3] = [223.0, 247.0, 246.0]; // #DFF7F6
+const SLATE_GREY: [f32; 3] = [138.0, 155.0, 176.0]; // #8A9BB0
+
+/// How one icon variant is painted.
+struct Style {
+    /// Diagonal gradient, top-left -> bottom-right.
+    from: [f32; 3],
+    to: [f32; 3],
+    /// Soft glow blob: alpha = glow_peak * exp(-(d/r)^4).
+    glow: [f32; 3],
+    glow_peak: f32,
+    /// Optional brighter core at the centre: (colour, peak alpha).
+    core: Option<([f32; 3], f32)>,
+    /// Optional inner border: (colour, alpha).
+    border: Option<([f32; 3], f32)>,
+}
+
+const NORMAL: Style = Style {
+    from: NAVY,
+    to: DEEP,
+    glow: TEAL,
+    glow_peak: 0.95,
+    core: Some((CORE_WHITE, 0.85)),
+    border: Some((SLATE, 0.40)),
+};
+
+const DISABLED: Style = Style {
+    from: SLATE,
+    to: NAVY,
+    glow: SLATE_GREY,
+    glow_peak: 0.55,
+    core: None,
+    border: None,
+};
 
 fn in_rounded_rect(x: f32, y: f32, s: f32, r: f32) -> bool {
     if x < 0.0 || y < 0.0 || x > s || y > s {
@@ -34,18 +67,38 @@ fn in_rounded_rect(x: f32, y: f32, s: f32, r: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
+/// Signed distance to the rounded square (negative inside).
+fn rounded_rect_sdf(x: f32, y: f32, s: f32, r: f32) -> f32 {
+    let half = s / 2.0;
+    let b = half - r;
+    let qx = (x - half).abs() - b;
+    let qy = (y - half).abs() - b;
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+fn mix(c: &mut [f32; 3], to: [f32; 3], a: f32) {
+    for k in 0..3 {
+        c[k] = c[k] * (1.0 - a) + to[k] * a;
+    }
+}
+
 /// Draws one icon at `size` px. Each pixel is averaged over a 4x4 grid of
 /// subsamples; coverage of the rounded square becomes the alpha channel.
-fn render(size: u32, from: [f32; 3], to: [f32; 3], circle_peak: f32) -> RgbaImage {
+fn render(size: u32, style: &Style) -> RgbaImage {
     let s = size as f32;
     let corner = 0.22 * s;
     // Small sizes get a larger, brighter blob so it still reads at 16-24 px.
     let small = size <= 24;
     let (blob_r, peak) = if small {
-        (0.36 * s, (circle_peak + 0.05).min(1.0))
+        (0.36 * s, (style.glow_peak + 0.05).min(1.0))
     } else {
-        (0.28 * s, circle_peak)
+        (0.28 * s, style.glow_peak)
     };
+    let core_r = 0.13 * s;
+    // Inner border about 1 px wide at 256 px, scaled down with the icon.
+    let border_w = (s / 256.0).max(0.5);
     let center = s / 2.0;
     let samples = (SUPERSAMPLE * SUPERSAMPLE) as f32;
 
@@ -63,20 +116,33 @@ fn render(size: u32, from: [f32; 3], to: [f32; 3], circle_peak: f32) -> RgbaImag
                     }
                     inside += 1;
 
-                    // Diagonal gradient, top-left -> bottom-right.
+                    // Diagonal gradient.
                     let t = ((x + y) / (2.0 * s)).clamp(0.0, 1.0);
                     let mut c = [0.0f32; 3];
                     for k in 0..3 {
-                        c[k] = from[k] + (to[k] - from[k]) * t;
+                        c[k] = style.from[k] + (style.to[k] - style.from[k]) * t;
                     }
 
-                    // Soft "blurred" white blob: alpha = peak * exp(-(d/r)^4).
+                    // Soft teal glow blob.
                     let dx = x - center;
                     let dy = y - center;
                     let d = (dx * dx + dy * dy).sqrt() / blob_r;
                     let a = peak * (-(d.powi(4))).exp();
-                    for k in 0..3 {
-                        c[k] = c[k] * (1.0 - a) + 255.0 * a;
+                    mix(&mut c, style.glow, a);
+
+                    // Smaller, brighter core blended toward white.
+                    if let Some((core_color, core_peak)) = style.core {
+                        let dc = (dx * dx + dy * dy).sqrt() / core_r;
+                        let ac = core_peak * (-(dc.powi(4))).exp();
+                        mix(&mut c, core_color, ac);
+                    }
+
+                    // Thin inner border for definition on dark taskbars.
+                    if let Some((border_color, border_alpha)) = style.border {
+                        let sdf = rounded_rect_sdf(x, y, s, corner);
+                        if sdf > -border_w {
+                            mix(&mut c, border_color, border_alpha);
+                        }
                     }
 
                     sum_r += c[0];
@@ -146,14 +212,8 @@ fn main() {
     let assets: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
     fs::create_dir_all(&assets).expect("creating assets/");
 
-    let normal: Vec<RgbaImage> = SIZES
-        .iter()
-        .map(|&s| render(s, BLUE, VIOLET, 0.95))
-        .collect();
-    let disabled: Vec<RgbaImage> = SIZES
-        .iter()
-        .map(|&s| render(s, GREY_LIGHT, GREY_DARK, 0.60))
-        .collect();
+    let normal: Vec<RgbaImage> = SIZES.iter().map(|&s| render(s, &NORMAL)).collect();
+    let disabled: Vec<RgbaImage> = SIZES.iter().map(|&s| render(s, &DISABLED)).collect();
 
     let normal_path = assets.join("blurwall.ico");
     let disabled_path = assets.join("blurwall-disabled.ico");

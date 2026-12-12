@@ -54,3 +54,11 @@ Rules for all workers
 | Icon generator + .ico assets + resource script | Haiku | `examples/gen_icon.rs`, `assets/`, `blurwall.rc` |
 | Start with Windows, Dim menu, tray icon loading | Sonnet | `src/autostart.rs`, `src/main.rs`, `src/config.rs` |
 | Integration, docs, verification | Opus | — |
+
+## Round 3 (2026-12-12)
+| Task | Owner | File(s) |
+|---|---|---|
+| Icon recolour to palette | Haiku | `examples/gen_icon.rs`, `assets/` |
+| Blur/Dim 0–100% + migration | Sonnet | `src/config.rs`, `src/wallpaper.rs` |
+| Themed Settings window, slim tray menu | Sonnet | `src/settings.rs`, `src/main.rs` |
+| Integration, preview review, docs | Opus | — |

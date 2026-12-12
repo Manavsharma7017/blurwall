@@ -10,19 +10,15 @@
 //!   add tray icon (NIF_MESSAGE|NIF_ICON|NIF_TIP, uCallbackMessage = WM_APP_TRAY, custom
 //!   icon from resources (id 1 enabled / 2 disabled, LoadIconMetric), tip "blurwall"), attach (desktop::find_target + overlay::create),
 //!   overlay::set_animation, install detect hooks, request a frame (wallpaper::spawn_build), evaluate once.
-//! - WM_APP_TRAY with WM_RBUTTONUP/WM_CONTEXTMENU: popup menu
+//! - WM_APP_TRAY: left click (WM_LBUTTONUP) opens/focuses the settings window (settings.rs);
+//!   WM_RBUTTONUP/WM_CONTEXTMENU: popup menu
 //!     ✓ Enabled
-//!     ✓ Start with Windows
-//!     ──
-//!     Blur mode ▸ (radio: BlurMode::ALL labels)
-//!     Blur intensity ▸ (radio: Intensity::ALL labels)
-//!     Animation ▸ (radio: Animation::ALL labels: Smooth / Fade only / Off)
-//!     Dim ▸ (radio: Off / 10% / 20% / 30% / 40%)
+//!     Settings…
 //!     ──
 //!     Exit
-//!   (SetForegroundWindow before TrackPopupMenu, PostMessage WM_NULL after.) Changes → save config,
-//!   intensity, dim or animation change → new frame request (level count depends on the animation),
-//!   then re-evaluate (animation also calls overlay::set_animation).
+//!   (SetForegroundWindow before TrackPopupMenu, PostMessage WM_NULL after.) Blur mode, intensity,
+//!   dim, animation and autostart live in the settings window, which calls `apply_settings`
+//!   (save, re-evaluate, overlay::set_animation, debounced frame rebuild via TIMER_REBUILD).
 //! - TIMER_DEBOUNCE: KillTimer, then apply(detect::evaluate(mode, own)).
 //!   Effective visibility = enabled && result (None → keep last). overlay::set_visible.
 //! - WM_APP_FRAME_READY: Box::from_raw the Frame; drop it if wParam generation < latest requested;
@@ -54,11 +50,12 @@ mod config;
 mod desktop;
 mod detect;
 mod overlay;
+mod settings;
 mod wallpaper;
 
 use std::cell::{Cell, RefCell};
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
 };
@@ -71,14 +68,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use config::{Animation, BlurMode, Config, Intensity, DIM_STEPS};
+use config::{Animation, Config};
 
 const ID_ENABLED: usize = 100;
-const ID_AUTOSTART: usize = 150;
-const ID_MODE_BASE: usize = 200;
-const ID_INTENSITY_BASE: usize = 300;
-const ID_ANIMATION_BASE: usize = 400;
-const ID_DIM_BASE: usize = 500;
+const ID_SETTINGS: usize = 110;
 const ID_EXIT: usize = 900;
 
 /// Tray icon callback message.
@@ -93,6 +86,9 @@ pub const DEBOUNCE_MS: u32 = 100;
 /// Overlay timer: fade/crossfade animation tick.
 pub const TIMER_FADE: usize = 2;
 pub const FADE_TICK_MS: u32 = 16;
+/// Controller timer: debounced wallpaper rebuild after blur/dim slider changes.
+pub const TIMER_REBUILD: usize = 3;
+pub const REBUILD_MS: u32 = 150;
 
 /// Number of blur levels built in Smooth mode (other modes build one).
 const SMOOTH_LEVELS: usize = 5;
@@ -219,14 +215,18 @@ fn attach() {
 }
 
 fn request_frame() {
-    let Some((hwnd, generation, intensity, animation, dim)) = with_app(|a| {
+    let Some((hwnd, generation, cfg)) = with_app(|a| {
         a.generation += 1;
-        (a.controller, a.generation, a.config.intensity, a.config.animation, a.config.dim)
+        (a.controller, a.generation, a.config)
     }) else {
         return;
     };
-    let levels = if animation == Animation::Smooth { SMOOTH_LEVELS } else { 1 };
-    wallpaper::spawn_build(hwnd, generation, wallpaper::BuildParams { intensity, levels, dim });
+    let levels = if cfg.animation == Animation::Smooth { SMOOTH_LEVELS } else { 1 };
+    wallpaper::spawn_build(
+        hwnd,
+        generation,
+        wallpaper::BuildParams { blur: cfg.blur, levels, dim: cfg.dim },
+    );
 }
 
 fn reevaluate() {
@@ -255,6 +255,8 @@ fn cleanup() {
     }
     let hooks = with_app(|a| a.hooks.take()).flatten();
     drop(hooks);
+    settings::close();
+    save_config();
     overlay::destroy();
     tray_op(NIM_DELETE);
     free_icons();
@@ -270,35 +272,6 @@ fn save_config() {
     }
 }
 
-fn append_radio_submenu<T: Copy + PartialEq>(
-    menu: HMENU,
-    title: &str,
-    base: usize,
-    items: &[T],
-    labels: impl Fn(T) -> &'static str,
-    current: T,
-) {
-    // SAFETY: plain menu construction on valid handles.
-    unsafe {
-        let Ok(sub) = CreatePopupMenu() else { return };
-        let mut cur = 0usize;
-        for (i, it) in items.iter().enumerate() {
-            let _ = AppendMenuW(sub, MF_STRING, base + i, &HSTRING::from(labels(*it)));
-            if *it == current {
-                cur = i;
-            }
-        }
-        let _ = CheckMenuRadioItem(
-            sub,
-            base as u32,
-            (base + items.len() - 1) as u32,
-            (base + cur) as u32,
-            MF_BYCOMMAND.0,
-        );
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, &HSTRING::from(title));
-    }
-}
-
 fn show_menu() {
     let Some((hwnd, cfg)) = with_app(|a| (a.controller, a.config)) else {
         return;
@@ -308,40 +281,7 @@ fn show_menu() {
         let Ok(menu) = CreatePopupMenu() else { return };
         let flags = if cfg.enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(menu, flags, ID_ENABLED, w!("Enabled"));
-        let auto_flags = if autostart::is_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, auto_flags, ID_AUTOSTART, w!("Start with Windows"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_radio_submenu(menu, "Blur mode", ID_MODE_BASE, &BlurMode::ALL, |m| m.label(), cfg.mode);
-        append_radio_submenu(
-            menu,
-            "Blur intensity",
-            ID_INTENSITY_BASE,
-            &Intensity::ALL,
-            |i| i.label(),
-            cfg.intensity,
-        );
-        append_radio_submenu(
-            menu,
-            "Animation",
-            ID_ANIMATION_BASE,
-            &Animation::ALL,
-            |a| a.label(),
-            cfg.animation,
-        );
-        append_radio_submenu(
-            menu,
-            "Dim",
-            ID_DIM_BASE,
-            &DIM_STEPS,
-            |d| match d {
-                0 => "Off",
-                10 => "10%",
-                20 => "20%",
-                30 => "30%",
-                _ => "40%",
-            },
-            cfg.dim,
-        );
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
 
@@ -369,48 +309,63 @@ fn toggle_enabled() {
     save_config();
     tray_op(NIM_MODIFY);
     reevaluate();
+    settings::refresh();
 }
 
 fn handle_command(id: usize) {
     match id {
-        0 => {}
         ID_ENABLED => toggle_enabled(),
-        ID_AUTOSTART => {
-            let want = !autostart::is_enabled();
-            if let Err(e) = autostart::set_enabled(want) {
-                log!("autostart: {e}");
+        ID_SETTINGS => {
+            if let Some(h) = controller() {
+                settings::open(h);
             }
         }
         ID_EXIT => cleanup(),
-        _ if (ID_DIM_BASE..ID_DIM_BASE + DIM_STEPS.len()).contains(&id) => {
-            let d = DIM_STEPS[id - ID_DIM_BASE];
-            with_app(|a| a.config.dim = d);
-            save_config();
-            request_frame();
-            reevaluate();
-        }
-        _ if (ID_MODE_BASE..ID_MODE_BASE + BlurMode::ALL.len()).contains(&id) => {
-            let m = BlurMode::ALL[id - ID_MODE_BASE];
-            with_app(|a| a.config.mode = m);
-            save_config();
-            reevaluate();
-        }
-        _ if (ID_INTENSITY_BASE..ID_INTENSITY_BASE + Intensity::ALL.len()).contains(&id) => {
-            let i = Intensity::ALL[id - ID_INTENSITY_BASE];
-            with_app(|a| a.config.intensity = i);
-            save_config();
-            request_frame();
-            reevaluate();
-        }
-        _ if (ID_ANIMATION_BASE..ID_ANIMATION_BASE + Animation::ALL.len()).contains(&id) => {
-            let a = Animation::ALL[id - ID_ANIMATION_BASE];
-            with_app(|app| app.config.animation = a);
-            save_config();
-            overlay::set_animation(a);
-            request_frame();
-            reevaluate();
-        }
         _ => {}
+    }
+}
+
+/// Current configuration (for the settings window).
+pub fn current_config() -> Option<Config> {
+    with_app(|a| a.config)
+}
+
+/// Apply a new config from the settings window: save it; if enabled/mode changed → re-evaluate
+/// and update the tray tip/icon; animation changed → overlay::set_animation + new frame;
+/// blur or dim changed → (re)arm a 150 ms TIMER_REBUILD so slider drags don't spam rebuilds.
+pub fn apply_settings(new: Config) {
+    let Some((old, hwnd)) = with_app(|a| {
+        let old = a.config;
+        a.config = new;
+        (old, a.controller)
+    }) else {
+        return;
+    };
+    let enabled_changed = old.enabled != new.enabled;
+    let mode_changed = old.mode != new.mode;
+    let anim_changed = old.animation != new.animation;
+    let strength_changed = old.blur != new.blur || old.dim != new.dim;
+    if !(enabled_changed || mode_changed || anim_changed || strength_changed) {
+        return;
+    }
+    if strength_changed && !(enabled_changed || mode_changed || anim_changed) {
+        // Saved when the rebuild timer fires (avoids a file write per slider tick).
+    } else {
+        save_config();
+    }
+    if enabled_changed {
+        tray_op(NIM_MODIFY);
+    }
+    if enabled_changed || mode_changed {
+        reevaluate();
+    }
+    if anim_changed {
+        overlay::set_animation(new.animation);
+        request_frame();
+    }
+    if strength_changed {
+        // SAFETY: (re)arming a timer on our own controller window.
+        let _ = unsafe { SetTimer(Some(hwnd), TIMER_REBUILD, REBUILD_MS, None) };
     }
 }
 
@@ -462,7 +417,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let ev = (lparam.0 as u32) & 0xFFFF;
             match ev {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(),
-                WM_LBUTTONDBLCLK => toggle_enabled(),
+                WM_LBUTTONUP => settings::open(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -472,6 +427,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // SAFETY: killing our own timer.
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_DEBOUNCE) };
                 reevaluate();
+                LRESULT(0)
+            } else if wparam.0 == TIMER_REBUILD {
+                // SAFETY: killing our own timer.
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_REBUILD) };
+                save_config();
+                request_frame();
                 LRESULT(0)
             } else {
                 // SAFETY: default processing.

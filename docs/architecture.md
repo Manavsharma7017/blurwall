@@ -82,9 +82,11 @@ virtual-screen origin with `ScreenToClient(parent)`.
 | Module | Owns | Public API (contract — see source doc comments) |
 |---|---|---|
 | `main.rs` | message loop, controller window, tray, app state, logging macro | `log!` macro, `WM_APP_FRAME_READY`, timer IDs |
-| `config.rs` | settings + persistence | `Config`, `BlurMode`, `Intensity`, `Animation`, `Config::load()`, `Config::save()`, `Intensity::sigma()` |
+| `config.rs` | settings + persistence | `Config` (enabled, mode, animation, blur 0–100, dim 0–100), `BlurMode`, `Animation`, `blur_sigma()`, `Config::load()`, `Config::save()` |
 | `desktop.rs` | finding where to attach | `Target`, `Layout`, `find_target()`, `dump_tree()`, `virtual_screen_rect()` |
-| `wallpaper.rs` | load, blur, compose | `Frame`, `spawn_build(notify, generation, intensity, levels)`, `build_frame(intensity, levels)` |
+| `wallpaper.rs` | load, position, blur, dim, compose | `Frame`, `BuildParams { blur, levels, dim }`, `spawn_build(notify, generation, params)`, `build_frame(params)` |
+| `settings.rs` | themed Settings window (custom-painted, GDI+ AA shapes) | `open()`, `close()`, `is_open()`, `refresh()` |
+| `autostart.rs` | Start with Windows (HKCU Run key) | `is_enabled()`, `set_enabled()` |
 | `overlay.rs` | the blur window, paint, fades | `create()`, `destroy()`, `is_alive()`, `hwnd()`, `set_frame()`, `set_visible()`, `set_animation()`, `reposition()` |
 | `detect.rs` | event hooks + window filtering | `Hooks` (unhooks on Drop), `install()`, `evaluate(mode, own)`, `is_real_app_window()` |
 
@@ -102,20 +104,16 @@ non-zero size, root owner is itself (or has `WS_EX_APPWINDOW`), and class not in
 {`Progman`, `WorkerW`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `Windows.UI.Core.CoreWindow`,
 our own classes}.
 
-## Intensity and animation
+## Blur strength and animation
 
-Intensity is a Gaussian sigma. `Intensity::sigma()` is defined on the **8× downscaled** image, so
-the effective full-resolution sigma of the strongest level is `S = 8 × sigma`:
+Blur is a percentage 0–100 (Settings ▸ Blur, ini `blur=`, default 30). `blur_sigma(blur) = 14 × blur/100`
+is the Gaussian sigma on the **8× downscaled** image, so the strongest level's full-resolution sigma is
+`S = 8 × blur_sigma` (30% ≈ 34 px, 100% ≈ 112 px). 0% skips blurring entirely (levels are the
+positioned canvas, still dimmed). Dim is 0–100% (ini `dim=`); level k of n is darkened by dim·k/n %,
+so 100% dim reaches black at the strongest level. Slider changes rebuild 150 ms after the last change.
+Legacy `intensity=` values migrate: super_light 7, light 14, medium 29, strong 50, extra_strong 79.
 
-| Preset | sigma (at 1/8) | S (full res) | ≈ effective radius |
-|---|---|---|---|
-| SuperLight | 1.0 | 8 | ~8 px |
-| Light | 2.0 | 16 | ~16 px |
-| Medium (default) | 4.0 | 32 | ~32 px |
-| Strong | 7.0 | 56 | ~56 px |
-| ExtraStrong | 11.0 | 88 | ~88 px |
-
-### Animation modes (`Animation`, tray ▸ Animation, ini `animation=`)
+### Animation modes (`Animation`, Settings ▸ Animation, ini `animation=`)
 
 | Mode | Behaviour | Levels built |
 |---|---|---|
